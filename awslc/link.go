@@ -14,6 +14,9 @@ static void awslc_link_init(void) { CRYPTO_library_init(); }
 */
 import "C"
 
+// fipsBuild is the flavour of this build: false for the default, symbol-prefixed, non-FIPS archive.
+const fipsBuild = false
+
 func init() {
 	C.awslc_link_init()
 }
