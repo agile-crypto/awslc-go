@@ -4,14 +4,33 @@ package colink
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/agile-crypto/ossl-go/ossl"
 )
 
+// pinnedRelease returns "AWS-LC <n>" for the AWSLC_TAG v<n> of ../../AWSLC_VERSION, the release
+// scripts/build-awslc.sh builds, so a version bump needs no edit here.
+func pinnedRelease(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("../../AWSLC_VERSION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "AWSLC_TAG="); ok {
+			return "AWS-LC " + strings.TrimPrefix(strings.TrimSpace(v), "v")
+		}
+	}
+	t.Fatal("AWSLC_VERSION has no AWSLC_TAG")
+	return ""
+}
+
 // TestCoLinkWithOsslGo links ossl-go (OpenSSL 3.5, dynamic) and the prefixed static AWS-LC into one binary.
-// Each library must answer its own calls: OpenSSL reports 3.5.x, AWS-LC reports 5.18.0, and an ECDSA P-256
+// Each library must answer its own calls: OpenSSL reports 3.5.x, AWS-LC reports the release AWSLC_VERSION
+// pins (5.18.0), and an ECDSA P-256
 // SHA-256 signature made by either verifies under the other, while a changed message fails under both.
 // Without the prefix, ossl-go's calls reach AWS-LC and the first key generation crashes.
 func TestCoLinkWithOsslGo(t *testing.T) {
@@ -21,8 +40,8 @@ func TestCoLinkWithOsslGo(t *testing.T) {
 	if err := ossl.CheckVersion(); err != nil {
 		t.Fatalf("ossl.CheckVersion() = %v", err)
 	}
-	if v := Version(); v != "AWS-LC 5.18.0" {
-		t.Fatalf("AWS-LC version = %q, want %q", v, "AWS-LC 5.18.0")
+	if want := pinnedRelease(t); Version() != want {
+		t.Fatalf("AWS-LC version = %q, want %q", Version(), want)
 	}
 
 	msg := []byte("awslc-go co-link message")
