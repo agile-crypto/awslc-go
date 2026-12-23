@@ -23,7 +23,7 @@ func newError(op string, res *C.awslc_res) *Error {
 			Lib:        int(res.lib[i]),
 			Reason:     int(res.reason[i]),
 			LibName:    goStringOrEmpty(res.libstr[i]),
-			ReasonText: goStringOrEmpty(res.reasonstr[i]),
+			ReasonText: C.GoString(&res.reasonstr[i][0]),
 		}
 	}
 	return e
