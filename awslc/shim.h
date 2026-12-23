@@ -24,6 +24,9 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <openssl/aead.h>
+#include <openssl/cipher.h>
+#include <openssl/digest.h>
 #include <openssl/err.h>
 
 // AWSLC_MAX_ERR is how many queue entries one result carries; more set `truncated`.
@@ -58,5 +61,78 @@ void awslc_drain(awslc_res *res);
 #define AWSLC_END(res)  \
   awslc_drain(&(res));  \
   return (res)
+
+// ---- The arena's destructor table (arena.go) ----
+
+// Kinds of C allocation an arena owns. Each kind has one destructor in awslc_arena_free.
+enum {
+  AWSLC_OWN_BYTES = 1,    // OPENSSL_malloc'd copy of public bytes: OPENSSL_free
+  AWSLC_OWN_SECRET = 2,   // OPENSSL_malloc'd copy of a secret: OPENSSL_cleanse, then OPENSSL_free
+  AWSLC_OWN_BN = 3,       // BIGNUM: BN_clear_free
+  AWSLC_OWN_PKEY = 4,     // EVP_PKEY: EVP_PKEY_free
+  AWSLC_OWN_ECSIG = 5,    // ECDSA_SIG: ECDSA_SIG_free
+  AWSLC_OWN_ECKEY = 6,    // EC_KEY: EC_KEY_free
+  AWSLC_OWN_OSSLBUF = 7,  // library output that may hold a secret (CBB_finish): OPENSSL_cleanse, OPENSSL_free
+};
+
+// awslc_arena_copy returns an OPENSSL_malloc'd copy of n bytes at p (n may be 0) followed by a NUL byte;
+// NULL when out of memory.
+uint8_t *awslc_arena_copy(const uint8_t *p, size_t n);
+
+// awslc_arena_bn returns BN_bin2bn of the n big-endian bytes at p; NULL on failure.
+void *awslc_arena_bn(const uint8_t *p, size_t n);
+
+// awslc_arena_free releases n arena items, last first, each with its kind's destructor. ptrs, kinds and
+// lens are Go memory that holds only C pointers and integers.
+void awslc_arena_free(void *const *ptrs, const int *kinds, const size_t *lens, size_t n);
+
+// awslc_arena_set_free_hook installs a function that awslc_arena_free calls for each item just before its
+// destructor (after any wipe). Tests only; NULL removes it.
+void awslc_arena_set_free_hook(void (*hook)(void *p, int kind, size_t len));
+
+// ---- SecureBuffer's allocator (secure.go) ----
+
+// awslc_secure_alloc maps a guard page, ceil(n / page) data pages and a guard page, locks the data pages
+// and excludes them from core dumps (and from a forked child where the kernel supports it). On success it
+// sets *data to the first data byte and returns rc AWSLC_OK. On failure nothing stays mapped, rc is
+// AWSLC_FAIL and *errnum is the errno of the call that failed, or -1 where SecureBuffer is not available.
+awslc_res awslc_secure_alloc(size_t n, uint8_t **data, int *errnum);
+
+// awslc_secure_free wipes the n-byte buffer at data, unlocks it and unmaps it with its guard pages. With
+// keep set (tests only) it wipes and unlocks but leaves the mapping in place; awslc_secure_unmap then
+// releases it.
+void awslc_secure_free(uint8_t *data, size_t n, int keep);
+void awslc_secure_unmap(uint8_t *data, size_t n);
+
+// awslc_cleanse is OPENSSL_cleanse: a wipe the compiler does not remove (Zero).
+void awslc_cleanse(void *p, size_t n);
+
+// ---- Version, FIPS status and self-test (version.go): passthrough, no indicator ----
+
+const char *awslc_runtime_version(void);  // awslc_version_string() of the linked library
+const char *awslc_build_version(void);    // AWSLC_VERSION_STRING of the headers compiled against
+int awslc_fips_mode(void);                // FIPS_mode()
+awslc_res awslc_self_test(void);          // BORINGSSL_self_test()
+
+// ---- Names (names.go): one switch from the closed Go enums to AWS-LC's static objects ----
+
+// Kinds of name; the ids within a kind are the Go constants' values.
+enum {
+  AWSLC_NAME_DIGEST = 1,
+  AWSLC_NAME_CIPHER = 2,
+  AWSLC_NAME_MAC = 3,
+  AWSLC_NAME_KEY = 4,
+  AWSLC_NAME_CURVE = 5,
+};
+
+// awslc_name_info resolves (kind, id): its NID, a size (digest output bytes, cipher key bytes, curve bits,
+// otherwise 0) and OBJ_nid2sn of the NID. Digests, ciphers with an EVP_CIPHER or EVP_AEAD and curves are
+// read from AWS-LC's static getters. Returns 1 when the id is known, 0 otherwise.
+int awslc_name_info(int kind, int id, int *nid, int *size, const char **sn);
+
+// Getters the families use with the same ids; NULL for an id without that kind of object.
+const EVP_MD *awslc_digest(int id);
+const EVP_CIPHER *awslc_cipher(int id);
+const EVP_AEAD *awslc_aead(int id);
 
 #endif  // AWSLC_GO_SHIM_H

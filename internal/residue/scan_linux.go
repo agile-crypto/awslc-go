@@ -1,0 +1,215 @@
+//go:build linux
+
+// Package residue finds copies of a secret left in the memory of the current process. It is a test helper:
+// each residue test plants a secret, runs the code under test, wipes the caller's copy, closes every object,
+// and then asks the scanner how many copies are left anywhere in the process.
+//
+// It is the scanner of ossl-go#7 (repro_scan_test.go), ported as a package:
+//
+//   - It reads every private, writable, anonymous mapping (Go heap, C heap and thread arenas, stacks)
+//     through /proc/self/mem.
+//   - The secret is kept on the Go heap only XOR-masked with 0xA5. The plain pattern is rebuilt, for the
+//     length of one scan, in a private mmap that the scan skips, as is the scan buffer.
+//   - It searches for the pattern minus its first 32 bytes, because glibc writes free-list pointers into
+//     the start of a freed chunk; patterns must therefore be longer than 32 bytes.
+//   - Each residue test runs in its own process (RunInChild), so tests cannot leave residue for each other.
+package residue
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"unsafe"
+)
+
+// headSkip is how many leading bytes of the pattern the scan ignores (glibc's free-list pointers).
+const headSkip = 32
+
+// scanBufSize is the size of the private scan buffer.
+const scanBufSize = 1 << 20
+
+// Probe holds one secret pattern and the private mappings it scans with.
+type Probe struct {
+	masked []byte // pattern ^ 0xA5: safe on the Go heap
+	needle []byte // the plain pattern while a scan runs, zero otherwise; in a private mmap
+	buf    []byte // scan buffer, in a private mmap
+}
+
+// Hit is one copy of the pattern found in process memory.
+type Hit struct {
+	Addr   uintptr
+	Region string // the mapping's name in /proc/self/maps, or [anon]
+}
+
+func (h Hit) String() string { return fmt.Sprintf("%#x in %s", h.Addr, h.Region) }
+
+// New returns a probe for the pattern masked ^ 0xA5. masked must be longer than 32 bytes. The probe's
+// mappings are released when the test ends.
+func New(tb testing.TB, masked []byte) *Probe {
+	tb.Helper()
+	if len(masked) <= headSkip {
+		tb.Fatalf("residue: a pattern of %d bytes is too short: the scan skips the first %d", len(masked), headSkip)
+	}
+	pg := os.Getpagesize()
+	nlen := (len(masked) + pg - 1) / pg * pg
+	n, err := syscall.Mmap(-1, 0, nlen, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		tb.Fatalf("residue: mmap: %v", err)
+	}
+	b, err := syscall.Mmap(-1, 0, scanBufSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		_ = syscall.Munmap(n)
+		tb.Fatalf("residue: mmap: %v", err)
+	}
+	tb.Cleanup(func() {
+		_ = syscall.Munmap(n)
+		_ = syscall.Munmap(b)
+	})
+	return &Probe{masked: masked, needle: n[:len(masked)], buf: b}
+}
+
+// Plain writes the plain pattern into dst, which the caller owns and must wipe, without making any other
+// copy. dst must be at least as long as the pattern.
+func (p *Probe) Plain(dst []byte) {
+	for i := range p.masked {
+		dst[i] = p.masked[i] ^ 0xA5
+	}
+}
+
+// Len is the pattern's length.
+func (p *Probe) Len() int { return len(p.masked) }
+
+// Count scans every private, writable, anonymous mapping of the process for the pattern (minus its first 32
+// bytes) and returns where it was found, ignoring the probe's own mappings.
+func (p *Probe) Count(tb testing.TB) []Hit {
+	tb.Helper()
+	full := p.needle
+	for i := range p.masked {
+		full[i] = p.masked[i] ^ 0xA5
+	}
+	needle := full[headSkip:]
+	defer func() {
+		clear(full)
+		clear(p.buf)
+	}()
+	own := func(a uintptr) bool {
+		in := func(m []byte) bool {
+			s := uintptr(unsafe.Pointer(unsafe.SliceData(m)))
+			return a >= s && a < s+uintptr(cap(m))
+		}
+		return in(full) || in(p.buf)
+	}
+
+	maps, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		tb.Fatalf("residue: %v", err)
+	}
+	mem, err := os.Open("/proc/self/mem")
+	if err != nil {
+		tb.Fatalf("residue: %v", err)
+	}
+	defer mem.Close()
+
+	var hits []Hit
+	sc := bufio.NewScanner(bytes.NewReader(maps))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		// address perms offset dev inode [name]; private writable mappings have perms "rw?p".
+		if len(f) < 5 || len(f[1]) < 4 || f[1][0] != 'r' || f[1][1] != 'w' || f[1][3] != 'p' {
+			continue
+		}
+		name := "[anon]"
+		if len(f) >= 6 {
+			name = strings.Join(f[5:], " ")
+		}
+		if strings.HasPrefix(name, "/") || name == "[vvar]" || name == "[vsyscall]" || name == "[vdso]" {
+			continue
+		}
+		r := strings.SplitN(f[0], "-", 2)
+		lo, err1 := strconv.ParseUint(r[0], 16, 64)
+		hi, err2 := strconv.ParseUint(r[1], 16, 64)
+		if err1 != nil || err2 != nil {
+			tb.Fatalf("residue: bad maps line %q", sc.Text())
+		}
+		overlap := uint64(len(needle) - 1)
+		for off := lo; off < hi; {
+			want := min(uint64(len(p.buf)), hi-off)
+			n, _ := mem.ReadAt(p.buf[:want], int64(off))
+			if n <= 0 {
+				break
+			}
+			chunk := p.buf[:n]
+			for i := 0; ; {
+				j := bytes.Index(chunk[i:], needle)
+				if j < 0 {
+					break
+				}
+				a := uintptr(off) + uintptr(i+j)
+				if !own(a) {
+					hits = append(hits, Hit{a, name})
+				}
+				i += j + 1
+			}
+			if uint64(n) < want || off+uint64(n) >= hi {
+				break
+			}
+			off += uint64(n) - overlap
+		}
+	}
+	return hits
+}
+
+// childEnv names the test a child process was started for.
+const childEnv = "AWSLC_RESIDUE_CHILD"
+
+// InChild reports whether this process is a child started by RunInChild or StartChild.
+func InChild() bool { return os.Getenv(childEnv) != "" }
+
+// RunInChild runs the calling test again in a child process: os/exec of the test binary with
+// -test.run=^<name>$. In the parent it waits for the child, fails the test when the child does not exit 0,
+// logs the child's output and returns false; the test must then return. In the child it returns true, and
+// the test runs its body.
+func RunInChild(t *testing.T) bool {
+	t.Helper()
+	inChild, state, out := StartChild(t, nil)
+	if inChild {
+		return true
+	}
+	if !state.Success() {
+		t.Errorf("child process %s: %s\n%s", t.Name(), state, out)
+	} else {
+		t.Logf("child process %s: %s\n%s", t.Name(), state, out)
+	}
+	return false
+}
+
+// StartChild is RunInChild for a test that judges the child's exit itself (a child that must die from a
+// signal, say). In the child it returns true and nothing else. In the parent it runs the child with extra
+// environment entries env ("KEY=value") and returns its final state and combined output.
+func StartChild(t *testing.T, env []string) (inChild bool, state *os.ProcessState, out []byte) {
+	t.Helper()
+	if os.Getenv(childEnv) == t.Name() {
+		return true, nil, nil
+	}
+	if InChild() {
+		t.Fatalf("residue: %s started a child from inside the child of %s", t.Name(), os.Getenv(childEnv))
+	}
+	parts := strings.Split(t.Name(), "/")
+	for i, s := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(s) + "$"
+	}
+	cmd := exec.Command(os.Args[0], "-test.run="+strings.Join(parts, "/"), "-test.count=1", "-test.v")
+	cmd.Env = append(append(os.Environ(), childEnv+"="+t.Name()), env...)
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil {
+		t.Fatalf("residue: starting the child for %s: %v", t.Name(), err)
+	}
+	return false, cmd.ProcessState, out
+}

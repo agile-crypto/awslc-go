@@ -6,7 +6,11 @@ package awslc
 // functions whose names start with test. Nothing in the package's API calls them.
 
 /*
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <openssl/err.h>
+#include <openssl/mem.h>
 #include "shim.h"
 
 // awslc_test_put_errors is a shim that follows the contract with a synthetic operation: it pushes n given
@@ -35,10 +39,108 @@ static void awslc_test_packed(int lib, int reason, uint32_t *packed, int *glib, 
 static void awslc_test_leave_error(int lib, int reason) {
   ERR_put_error(lib, 0, reason, "awslc_test_stray", 0);
 }
+
+// ---- Arena free log ----
+//
+// The log is kept in C and filled by the hook awslc_arena_free calls just before each destructor, after any
+// wipe; Go reads it after the free. No Go code runs inside awslc_arena_free, so free stays one cgo call.
+
+#define AWSLC_TEST_LOG_MAX 64
+typedef struct { void *p; int kind; size_t len; size_t nonzero; } awslc_test_free_entry;
+static awslc_test_free_entry awslc_test_log[AWSLC_TEST_LOG_MAX];
+static size_t awslc_test_log_n;
+
+static void awslc_test_free_hook(void *p, int kind, size_t len) {
+  if (awslc_test_log_n == AWSLC_TEST_LOG_MAX) return;
+  size_t nz = 0;
+  if (kind == AWSLC_OWN_BYTES || kind == AWSLC_OWN_SECRET || kind == AWSLC_OWN_OSSLBUF) {
+    const uint8_t *b = p;
+    for (size_t i = 0; i < len; i++) nz += b[i] != 0;
+  }
+  awslc_test_free_entry e = {p, kind, len, nz};
+  awslc_test_log[awslc_test_log_n++] = e;
+}
+
+static void awslc_test_log_start(void) {
+  awslc_test_log_n = 0;
+  awslc_arena_set_free_hook(awslc_test_free_hook);
+}
+
+static size_t awslc_test_log_stop(void) {
+  awslc_arena_set_free_hook(NULL);
+  return awslc_test_log_n;
+}
+
+static void awslc_test_log_entry(size_t i, void **p, int *kind, size_t *len, size_t *nonzero) {
+  *p = awslc_test_log[i].p;
+  *kind = awslc_test_log[i].kind;
+  *len = awslc_test_log[i].len;
+  *nonzero = awslc_test_log[i].nonzero;
+}
+
+// A library-style output buffer (OPENSSL_malloc), for the OSSLBUF kind.
+static void *awslc_test_new_osslbuf(size_t n, int fill) {
+  void *p = OPENSSL_malloc(n);
+  if (p != NULL) memset(p, fill, n);
+  return p;
+}
+static int awslc_test_osslbuf_byte(const void *p, size_t i) { return ((const uint8_t *)p)[i]; }
+static void awslc_test_free_ossl(void *p) { OPENSSL_free(p); }
+
+// awslc_test_plant_plain_free copies n bytes into a malloc'd buffer and frees it with plain free(), with no
+// wipe: the leak the residue scanner must be able to see.
+static void awslc_test_plant_plain_free(const uint8_t *src, size_t n) {
+  uint8_t *p = malloc(n);
+  if (p == NULL) abort();
+  memcpy(p, src, n);
+  __asm__ __volatile__("" : : "r"(p) : "memory");  // keep the copy from being optimised away
+  free(p);
+}
+
+// ---- SecureBuffer ----
+
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#endif
+
+// awslc_test_secure_write writes one byte at data[off]. It first restores the default SIGSEGV action and
+// disables core files, so that a write into a guard page kills the process with SIGSEGV instead of entering
+// the Go runtime's signal handler.
+static void awslc_test_secure_write(uint8_t *data, long off) {
+#if defined(__linux__)
+  struct rlimit nocore = {0, 0};
+  setrlimit(RLIMIT_CORE, &nocore);
+  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);  // no core, even when core_pattern pipes to a handler
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_DFL;
+  sigaction(SIGSEGV, &sa, NULL);
+  sigaction(SIGBUS, &sa, NULL);
+#endif
+  volatile uint8_t *v = data;
+  v[off] = 0x5A;
+}
+
+static int awslc_test_set_memlock(unsigned long bytes) {
+#if defined(__linux__)
+  struct rlimit r = {bytes, bytes};
+  if (setrlimit(RLIMIT_MEMLOCK, &r) != 0) return errno;
+  return 0;
+#else
+  (void)bytes;
+  return -1;
+#endif
+}
 */
 import "C"
 
-import "unsafe"
+import (
+	"os"
+	"syscall"
+	"unsafe"
+)
 
 // testShimErrors runs a contract shim that fails with the given entries (or succeeds when there are none)
 // and returns what op would return.
@@ -64,4 +166,109 @@ func testPackedCode(lib, reason int) (packed uint32, gotLib, gotReason int) {
 // testLeaveStrayError leaves one entry on the current thread's queue.
 func testLeaveStrayError(lib, reason int) {
 	C.awslc_test_leave_error(C.int(lib), C.int(reason))
+}
+
+// testFreeEntry is one item awslc_arena_free released, as the C hook saw it just before the destructor.
+type testFreeEntry struct {
+	ptr     unsafe.Pointer
+	kind    int
+	len     int
+	nonzero int // non-zero bytes left in a buffer kind
+}
+
+// testArenaLogStart and testArenaLogStop record what every arena free releases in between. Not for
+// concurrent use: the arena tests do not run in parallel.
+func testArenaLogStart() { C.awslc_test_log_start() }
+
+func testArenaLogStop() []testFreeEntry {
+	n := int(C.awslc_test_log_stop())
+	out := make([]testFreeEntry, n)
+	for i := range out {
+		var p unsafe.Pointer
+		var kind C.int
+		var l, nz C.size_t
+		C.awslc_test_log_entry(C.size_t(i), &p, &kind, &l, &nz)
+		out[i] = testFreeEntry{p, int(kind), int(l), int(nz)}
+	}
+	return out
+}
+
+// testNewOSSLBuf returns an OPENSSL_malloc'd buffer of n bytes filled with fill, as a library output.
+func testNewOSSLBuf(n int, fill byte) unsafe.Pointer {
+	p := C.awslc_test_new_osslbuf(C.size_t(n), C.int(fill))
+	if p == nil {
+		panic("awslc: OPENSSL_malloc failed")
+	}
+	return p
+}
+
+func testOSSLBufByte(p unsafe.Pointer, i int) byte {
+	return byte(C.awslc_test_osslbuf_byte(p, C.size_t(i)))
+}
+
+func testFreeOSSL(p unsafe.Pointer) { C.awslc_test_free_ossl(p) }
+
+// testPlantPlainFree copies secret into C memory and frees it with plain free(), without a wipe.
+func testPlantPlainFree(secret []byte) {
+	C.awslc_test_plant_plain_free((*C.uint8_t)(unsafe.Pointer(&secret[0])), C.size_t(len(secret)))
+}
+
+// testSecureLive returns the balance counter: SecureBuffers made and not released.
+func testSecureLive() int64 { return secureLive.Load() }
+
+// testSecureWrite writes one byte at offset off from the buffer's first byte, with SIGSEGV set to its
+// default action: a write into a guard page kills the process.
+func testSecureWrite(b *SecureBuffer, off int) {
+	b.mu.Lock()
+	data := b.data
+	b.mu.Unlock()
+	C.awslc_test_secure_write(data, C.long(off))
+}
+
+// testSecureCloseKeepMapped closes b as Close does (wipe, unlock, counter) but leaves the data pages mapped.
+// It returns a read-only view of them and a function that unmaps them; the caller must call it.
+func testSecureCloseKeepMapped(b *SecureBuffer) (view []byte, unmap func()) {
+	b.mu.Lock()
+	data, n := b.data, b.n
+	b.mu.Unlock()
+	if err := b.close(true); err != nil {
+		panic(err)
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(data)), testSecureDataLen(n)), func() {
+		C.awslc_secure_unmap(data, C.size_t(n))
+	}
+}
+
+// testSecureDataLen is the size of a buffer's data mapping: n rounded up to whole pages.
+func testSecureDataLen(n int) int {
+	pg := os.Getpagesize()
+	return (n + pg - 1) / pg * pg
+}
+
+// testSetMemlockLimit sets RLIMIT_MEMLOCK of this process.
+func testSetMemlockLimit(bytes uint64) error {
+	if e := C.awslc_test_set_memlock(C.ulong(bytes)); e != 0 {
+		return syscall.Errno(e)
+	}
+	return nil
+}
+
+// Kinds of name for testNameInfo: AWSLC_NAME_* in shim.h.
+const (
+	nameKindDigest = int(C.AWSLC_NAME_DIGEST)
+	nameKindCipher = int(C.AWSLC_NAME_CIPHER)
+	nameKindMAC    = int(C.AWSLC_NAME_MAC)
+	nameKindKey    = int(C.AWSLC_NAME_KEY)
+	nameKindCurve  = int(C.AWSLC_NAME_CURVE)
+)
+
+// testNameInfo resolves (kind, id) through the C switch: NID, size, short name, known.
+func testNameInfo(kind, id int) (nid, size int, sn string, ok bool) {
+	var n, s C.int
+	var p *C.char
+	ok = C.awslc_name_info(C.int(kind), C.int(id), &n, &s, &p) == 1
+	if p != nil {
+		sn = C.GoString(p)
+	}
+	return int(n), int(s), sn, ok
 }

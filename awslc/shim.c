@@ -4,6 +4,23 @@
 
 #include "shim.h"
 
+#include <openssl/bn.h>
+#include <openssl/crypto.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
+#include <openssl/ecdsa.h>
+#include <openssl/evp.h>
+#include <openssl/mem.h>
+#include <openssl/nid.h>
+#include <openssl/obj.h>
+#include <openssl/service_indicator.h>
+
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 void awslc_drain(awslc_res *res) {
   uint32_t packed;
   res->nerr = 0;
@@ -19,4 +36,296 @@ void awslc_drain(awslc_res *res) {
     res->libstr[i] = ERR_lib_error_string(packed);
     res->reasonstr[i] = ERR_reason_error_string(packed);
   }
+}
+
+// ---- Arena ----
+
+static void (*arena_free_hook)(void *p, int kind, size_t len);
+
+void awslc_arena_set_free_hook(void (*hook)(void *p, int kind, size_t len)) { arena_free_hook = hook; }
+
+uint8_t *awslc_arena_copy(const uint8_t *p, size_t n) {
+  // One spare byte, so that a zero-length copy is still a distinct allocation and a C string has its NUL.
+  uint8_t *q = OPENSSL_malloc(n + 1);
+  if (q == NULL) {
+    return NULL;
+  }
+  if (n > 0) {
+    memcpy(q, p, n);
+  }
+  q[n] = 0;
+  return q;
+}
+
+void *awslc_arena_bn(const uint8_t *p, size_t n) { return BN_bin2bn(p, n, NULL); }
+
+void awslc_arena_free(void *const *ptrs, const int *kinds, const size_t *lens, size_t n) {
+  for (size_t i = n; i-- > 0;) {
+    void *p = ptrs[i];
+    if (p == NULL) {
+      continue;
+    }
+    switch (kinds[i]) {
+      case AWSLC_OWN_SECRET:
+      case AWSLC_OWN_OSSLBUF:
+        OPENSSL_cleanse(p, lens[i]);
+        break;
+      default:
+        break;
+    }
+    if (arena_free_hook != NULL) {
+      arena_free_hook(p, kinds[i], lens[i]);
+    }
+    switch (kinds[i]) {
+      case AWSLC_OWN_BYTES:
+      case AWSLC_OWN_SECRET:
+      case AWSLC_OWN_OSSLBUF:
+        OPENSSL_free(p);
+        break;
+      case AWSLC_OWN_BN:
+        BN_clear_free((BIGNUM *)p);
+        break;
+      case AWSLC_OWN_PKEY:
+        EVP_PKEY_free((EVP_PKEY *)p);
+        break;
+      case AWSLC_OWN_ECSIG:
+        ECDSA_SIG_free((ECDSA_SIG *)p);
+        break;
+      case AWSLC_OWN_ECKEY:
+        EC_KEY_free((EC_KEY *)p);
+        break;
+      default:
+        abort();  // a kind with no destructor is a bug in arena.go
+    }
+  }
+}
+
+// ---- SecureBuffer ----
+
+#if defined(__linux__)
+
+static size_t secure_data_len(size_t n, size_t pg) { return (n + pg - 1) / pg * pg; }
+
+awslc_res awslc_secure_alloc(size_t n, uint8_t **data, int *errnum) {
+  AWSLC_BEGIN(res);
+  size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+  size_t dl = secure_data_len(n, pg);
+  size_t total = dl + 2 * pg;
+  uint8_t *base = NULL;
+  *data = NULL;
+  *errnum = 0;
+  res.rc = AWSLC_FAIL;
+  if (n == 0 || dl < n) {
+    *errnum = EINVAL;
+    goto out;
+  }
+  base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (base == MAP_FAILED) {
+    *errnum = errno;
+    base = NULL;
+    goto out;
+  }
+  uint8_t *d = base + pg;
+  if (mprotect(d, dl, PROT_READ | PROT_WRITE) != 0 || mlock(d, dl) != 0 ||
+      madvise(d, dl, MADV_DONTDUMP) != 0) {
+    *errnum = errno;
+    goto out;
+  }
+#if defined(MADV_WIPEONFORK)
+  if (madvise(d, dl, MADV_WIPEONFORK) != 0 && errno != EINVAL) {
+    *errnum = errno;
+    goto out;
+  }
+#endif
+  *data = d;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK && base != NULL) {
+    munmap(base, total);  // also drops any lock taken above
+  }
+  AWSLC_END(res);
+}
+
+void awslc_secure_free(uint8_t *data, size_t n, int keep) {
+  size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+  size_t dl = secure_data_len(n, pg);
+  OPENSSL_cleanse(data, dl);
+  munlock(data, dl);
+  if (!keep) {
+    munmap(data - pg, dl + 2 * pg);
+  }
+}
+
+void awslc_secure_unmap(uint8_t *data, size_t n) {
+  size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+  munmap(data - pg, secure_data_len(n, pg) + 2 * pg);
+}
+
+#else  // !__linux__: no MADV_DONTDUMP, so no SecureBuffer (documented gap)
+
+awslc_res awslc_secure_alloc(size_t n, uint8_t **data, int *errnum) {
+  AWSLC_BEGIN(res);
+  (void)n;
+  *data = NULL;
+  *errnum = -1;
+  res.rc = AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+void awslc_secure_free(uint8_t *data, size_t n, int keep) { (void)data, (void)n, (void)keep; }
+void awslc_secure_unmap(uint8_t *data, size_t n) { (void)data, (void)n; }
+
+#endif
+
+void awslc_cleanse(void *p, size_t n) { OPENSSL_cleanse(p, n); }
+
+// ---- Version, FIPS status, self-test ----
+
+const char *awslc_runtime_version(void) { return awslc_version_string(); }
+const char *awslc_build_version(void) { return AWSLC_VERSION_STRING; }
+int awslc_fips_mode(void) { return FIPS_mode(); }
+
+awslc_res awslc_self_test(void) {
+  AWSLC_BEGIN(res);
+  res.rc = BORINGSSL_self_test() == 1 ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+// ---- Names ----
+//
+// The ids are the values of the Go constants in names.go; TestNamesResolve checks every one against the
+// NIDs of AWS-LC's nid.h.
+
+const EVP_MD *awslc_digest(int id) {
+  switch (id) {
+    case 1: return EVP_sha1();
+    case 2: return EVP_sha224();
+    case 3: return EVP_sha256();
+    case 4: return EVP_sha384();
+    case 5: return EVP_sha512();
+    case 6: return EVP_sha512_224();
+    case 7: return EVP_sha512_256();
+    case 8: return EVP_sha3_224();
+    case 9: return EVP_sha3_256();
+    case 10: return EVP_sha3_384();
+    case 11: return EVP_sha3_512();
+    case 12: return EVP_shake128();
+    case 13: return EVP_shake256();
+    case 14: return EVP_md5();
+    default: return NULL;
+  }
+}
+
+const EVP_AEAD *awslc_aead(int id) {
+  switch (id) {
+    case 1: return EVP_aead_aes_128_gcm();
+    case 2: return EVP_aead_aes_192_gcm();
+    case 3: return EVP_aead_aes_256_gcm();
+    case 19: return EVP_aead_chacha20_poly1305();
+    default: return NULL;
+  }
+}
+
+const EVP_CIPHER *awslc_cipher(int id) {
+  switch (id) {
+    case 1: return EVP_aes_128_gcm();
+    case 2: return EVP_aes_192_gcm();
+    case 3: return EVP_aes_256_gcm();
+    case 4: return EVP_aes_128_ccm();
+    case 5: return EVP_aes_192_ccm();
+    case 6: return EVP_aes_256_ccm();
+    case 7: return EVP_aes_128_cbc();
+    case 8: return EVP_aes_192_cbc();
+    case 9: return EVP_aes_256_cbc();
+    case 10: return EVP_aes_128_ctr();
+    case 11: return EVP_aes_192_ctr();
+    case 12: return EVP_aes_256_ctr();
+    case 19: return EVP_chacha20_poly1305();
+    default: return NULL;
+  }
+}
+
+// Key wrap without an EVP_CIPHER in AWS-LC (AES_wrap_key, AES_wrap_key_padded): NID and key bytes.
+static int cipher_wrap_info(int id, int *nid, int *keylen) {
+  switch (id) {
+    case 13: *nid = NID_id_aes128_wrap; *keylen = 16; return 1;
+    case 14: *nid = NID_id_aes192_wrap; *keylen = 24; return 1;
+    case 15: *nid = NID_id_aes256_wrap; *keylen = 32; return 1;
+    case 16: *nid = NID_id_aes128_wrap_pad; *keylen = 16; return 1;
+    case 17: *nid = NID_id_aes192_wrap_pad; *keylen = 24; return 1;
+    case 18: *nid = NID_id_aes256_wrap_pad; *keylen = 32; return 1;
+    default: return 0;
+  }
+}
+
+static const EC_GROUP *awslc_curve(int id) {
+  switch (id) {
+    case 1: return EC_group_p224();
+    case 2: return EC_group_p256();
+    case 3: return EC_group_p384();
+    case 4: return EC_group_p521();
+    default: return NULL;
+  }
+}
+
+int awslc_name_info(int kind, int id, int *nid, int *size, const char **sn) {
+  *nid = NID_undef;
+  *size = 0;
+  *sn = NULL;
+  switch (kind) {
+    case AWSLC_NAME_DIGEST: {
+      const EVP_MD *md = awslc_digest(id);
+      if (md == NULL) return 0;
+      *nid = EVP_MD_type(md);
+      *size = (int)EVP_MD_size(md);
+      break;
+    }
+    case AWSLC_NAME_CIPHER: {
+      if (cipher_wrap_info(id, nid, size)) {
+        break;  // key wrap: AES_wrap_key / AES_wrap_key_padded, no EVP_CIPHER
+      }
+      const EVP_CIPHER *c = awslc_cipher(id);
+      if (c == NULL) return 0;
+      *nid = EVP_CIPHER_nid(c);
+      *size = (int)EVP_CIPHER_key_length(c);
+      const EVP_AEAD *a = awslc_aead(id);
+      if (a != NULL && (int)EVP_AEAD_key_length(a) != *size) {
+        return 0;  // the AEAD and the cipher must agree on the key size
+      }
+      break;
+    }
+    case AWSLC_NAME_MAC:
+      switch (id) {
+        case 1: *nid = NID_hmac; break;
+        case 2: *nid = NID_cmac; break;
+        default: return 0;
+      }
+      break;
+    case AWSLC_NAME_KEY:
+      switch (id) {
+        case 1: *nid = EVP_PKEY_RSA; break;
+        case 2: *nid = EVP_PKEY_EC; break;
+        case 3: *nid = EVP_PKEY_ED25519; break;
+        case 4: *nid = EVP_PKEY_X25519; break;
+        case 5: *nid = NID_MLKEM512; break;
+        case 6: *nid = NID_MLKEM768; break;
+        case 7: *nid = NID_MLKEM1024; break;
+        case 8: *nid = NID_MLDSA44; break;
+        case 9: *nid = NID_MLDSA65; break;
+        case 10: *nid = NID_MLDSA87; break;
+        default: return 0;
+      }
+      break;
+    case AWSLC_NAME_CURVE: {
+      const EC_GROUP *g = awslc_curve(id);
+      if (g == NULL) return 0;
+      *nid = EC_GROUP_get_curve_name(g);
+      *size = (int)EC_GROUP_get_degree(g);
+      break;
+    }
+    default:
+      return 0;
+  }
+  *sn = OBJ_nid2sn(*nid);
+  return *nid != NID_undef;
 }

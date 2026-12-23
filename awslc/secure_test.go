@@ -1,0 +1,303 @@
+//go:build cgo && linux
+
+package awslc
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/agile-crypto/awslc-go/internal/residue"
+)
+
+// TestSecureBufferBalance checks the exact balance counter: every NewSecureBuffer adds one, every first
+// Close takes one away, and a second Close changes nothing.
+func TestSecureBufferBalance(t *testing.T) {
+	if n := testSecureLive(); n != 0 {
+		t.Fatalf("live secure buffers at start = %d, want 0", n)
+	}
+	a, err := NewSecureBuffer(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewSecureBuffer(os.Getpagesize() * 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := testSecureLive(); n != 2 {
+		t.Fatalf("live = %d with two open buffers, want 2", n)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := testSecureLive(); n != 1 {
+		t.Fatalf("live = %d after one Close, want 1", n)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil", err)
+	}
+	if n := testSecureLive(); n != 1 {
+		t.Fatalf("live = %d after a second Close of the same buffer, want 1", n)
+	}
+	c, err := NewSecureBuffer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+	_ = c.Close()
+	if n := testSecureLive(); n != 0 {
+		t.Fatalf("live = %d after every buffer closed, want 0", n)
+	}
+	if a.Bytes() != nil || a.Len() != 0 {
+		t.Fatalf("closed buffer: Bytes %v, Len %d; want nil, 0", a.Bytes(), a.Len())
+	}
+	for _, n := range []int{0, -1, 64<<20 + 1} {
+		if sb, err := NewSecureBuffer(n); err == nil || sb != nil {
+			t.Errorf("NewSecureBuffer(%d) = %v, %v; want nil and an error", n, sb, err)
+		}
+	}
+	if n := testSecureLive(); n != 0 {
+		t.Fatalf("live = %d after refused sizes, want 0", n)
+	}
+}
+
+// TestSecureBufferGuardPagesFault writes one byte just before the first byte and, in a second child, one
+// byte just after the last byte of a page-sized buffer. Each child must die from SIGSEGV: the guard pages are
+// there and unmapped for access.
+func TestSecureBufferGuardPagesFault(t *testing.T) {
+	pg := os.Getpagesize()
+	for _, c := range []struct {
+		name string
+		off  int
+	}{{"Before", -1}, {"After", pg}} {
+		t.Run(c.name, func(t *testing.T) {
+			inChild, state, out := residue.StartChild(t, nil)
+			if inChild {
+				b, err := NewSecureBuffer(pg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				testSecureWrite(b, c.off) // must not return
+				t.Fatalf("a write at offset %d of a %d-byte secure buffer did not fault", c.off, pg)
+				return
+			}
+			ws, ok := state.Sys().(syscall.WaitStatus)
+			if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGSEGV {
+				t.Fatalf("child writing at offset %d: %s, want killed by SIGSEGV\n%s", c.off, state, out)
+			}
+			t.Logf("child writing at offset %d: %s", c.off, state)
+		})
+	}
+}
+
+// TestSecureBufferLockedAndNoDump reads the kernel's view of a live buffer: its smaps entry shows every data
+// page locked and the VmFlags lo (locked) and dd (do not dump), and VmLck in /proc/self/status grows by at
+// least the data pages while it is open and drops back after Close.
+func TestSecureBufferLockedAndNoDump(t *testing.T) {
+	pg := os.Getpagesize()
+	n := 3*pg + 1
+	dataKB := 4 * pg / 1024
+	before := vmLckKB(t)
+	b, err := NewSecureBuffer(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := uintptr(unsafe.Pointer(unsafe.SliceData(b.Bytes())))
+	locked, flags, size := smapsEntry(t, addr)
+	during := vmLckKB(t)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after := vmLckKB(t)
+	t.Logf("data mapping at %#x: Size %d kB, Locked %d kB, VmFlags %s; VmLck before %d kB, open %d kB, after Close %d kB",
+		addr, size, locked, strings.Join(flags, " "), before, during, after)
+
+	if size != dataKB || locked != dataKB {
+		t.Errorf("smaps: Size %d kB, Locked %d kB, want both %d kB (the data pages, no guard page)", size, locked, dataKB)
+	}
+	for _, f := range []string{"lo", "dd"} {
+		if !contains(flags, f) {
+			t.Errorf("VmFlags %v lack %q", flags, f)
+		}
+	}
+	if during-before < dataKB {
+		t.Errorf("VmLck grew by %d kB while open, want at least %d kB", during-before, dataKB)
+	}
+	if after != before {
+		t.Errorf("VmLck after Close = %d kB, want %d kB as before", after, before)
+	}
+}
+
+// TestSecureBufferWipedOnClose fills a buffer with 0xA5, closes it through a hook that keeps the mapping
+// readable after Close's wipe, and checks every data byte is zero.
+func TestSecureBufferWipedOnClose(t *testing.T) {
+	pg := os.Getpagesize()
+	b, err := NewSecureBuffer(2 * pg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := b.Bytes()
+	for i := range data {
+		data[i] = 0xA5
+	}
+	view, unmap := testSecureCloseKeepMapped(b)
+	defer unmap()
+	if len(view) != 2*pg {
+		t.Fatalf("kept mapping has %d data bytes, want %d", len(view), 2*pg)
+	}
+	nonzero := 0
+	for _, c := range view {
+		if c != 0 {
+			nonzero++
+		}
+	}
+	if nonzero != 0 {
+		t.Fatalf("%d of %d data bytes non-zero after Close", nonzero, len(view))
+	}
+	if b.Bytes() != nil || testSecureLive() != 0 {
+		t.Fatalf("after Close: Bytes %v, live %d; want nil, 0", b.Bytes(), testSecureLive())
+	}
+}
+
+// TestSecureBufferMlockFailureIsError lowers RLIMIT_MEMLOCK below one page in a child process: NewSecureBuffer
+// must fail with an error that names the errno, return no buffer, and leave the counter at 0. A weaker,
+// unlocked buffer is never returned.
+func TestSecureBufferMlockFailureIsError(t *testing.T) {
+	if !residue.RunInChild(t) {
+		return
+	}
+	if err := testSetMemlockLimit(1024); err != nil {
+		t.Fatalf("setrlimit(RLIMIT_MEMLOCK): %v", err)
+	}
+	if os.Geteuid() == 0 {
+		t.Log("running as root: CAP_IPC_LOCK lets mlock ignore RLIMIT_MEMLOCK, so this test cannot see the failure")
+	}
+	b, err := NewSecureBuffer(64)
+	if err == nil || b != nil {
+		t.Fatalf("NewSecureBuffer under a 1 KiB RLIMIT_MEMLOCK = %v, %v; want nil and an error", b, err)
+	}
+	if !errors.Is(err, syscall.ENOMEM) && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EAGAIN) {
+		t.Errorf("error %v does not wrap ENOMEM, EPERM or EAGAIN", err)
+	}
+	if n := testSecureLive(); n != 0 {
+		t.Fatalf("live = %d after a failed NewSecureBuffer, want 0", n)
+	}
+	t.Logf("NewSecureBuffer under RLIMIT_MEMLOCK 1 KiB: %v", err)
+}
+
+// TestSecureBufferCleanupNet drops a buffer without Close: the AddCleanup net must release it (the counter
+// returns to 0) and count that it had to. Close stops the net, which TestSecureBufferBalance covers: there
+// the counter never goes below 0.
+func TestSecureBufferCleanupNet(t *testing.T) {
+	if n := testSecureLive(); n != 0 {
+		t.Fatalf("live = %d at start, want 0", n)
+	}
+	before := secureCleanups.Load()
+	func() {
+		b, err := NewSecureBuffer(16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Bytes()[0] = 1
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for testSecureLive() != 0 && time.Now().Before(deadline) {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := testSecureLive(); n != 0 {
+		t.Fatalf("live = %d 10 s after the buffer became unreachable, want 0", n)
+	}
+	if got := secureCleanups.Load() - before; got != 1 {
+		t.Fatalf("cleanups ran %d times, want 1", got)
+	}
+}
+
+// TestZero checks the exported wipe for plain slices.
+func TestZero(t *testing.T) {
+	b := bytes.Repeat([]byte{0xFF}, 33)
+	Zero(b)
+	if !bytes.Equal(b, make([]byte, 33)) {
+		t.Fatalf("Zero left %x", b)
+	}
+	Zero(nil)
+}
+
+func vmLckKB(t *testing.T) int {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "VmLck:"); ok {
+			return kb(t, v)
+		}
+	}
+	t.Fatal("no VmLck in /proc/self/status")
+	return 0
+}
+
+// smapsEntry returns Locked (kB), VmFlags and Size (kB) of the mapping that holds addr.
+func smapsEntry(t *testing.T, addr uintptr) (locked int, flags []string, size int) {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/smaps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	in, found := false, false
+	for sc.Scan() {
+		line := sc.Text()
+		f := strings.Fields(line)
+		if len(f) > 0 && strings.Contains(f[0], "-") && !strings.HasSuffix(f[0], ":") {
+			r := strings.SplitN(f[0], "-", 2)
+			lo, err1 := strconv.ParseUint(r[0], 16, 64)
+			hi, err2 := strconv.ParseUint(r[1], 16, 64)
+			in = err1 == nil && err2 == nil && uint64(addr) >= lo && uint64(addr) < hi
+			found = found || in
+			continue
+		}
+		if !in {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "Size:"):
+			size = kb(t, strings.TrimPrefix(line, "Size:"))
+		case strings.HasPrefix(line, "Locked:"):
+			locked = kb(t, strings.TrimPrefix(line, "Locked:"))
+		case strings.HasPrefix(line, "VmFlags:"):
+			flags = strings.Fields(strings.TrimPrefix(line, "VmFlags:"))
+		}
+	}
+	if !found {
+		t.Fatalf("no smaps entry holds %#x", addr)
+	}
+	return locked, flags, size
+}
+
+func kb(t *testing.T, v string) int {
+	t.Helper()
+	n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(v), " kB"))
+	if err != nil {
+		t.Fatalf("bad kB value %q", v)
+	}
+	return n
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
