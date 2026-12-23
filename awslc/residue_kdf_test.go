@@ -41,28 +41,37 @@ func residueProbe(t *testing.T, n int) (*residue.Probe, []byte) {
 	return p, secret
 }
 
-// residueProbeRepeated is residueProbe for a secret of n <= 32 bytes, shorter than the scanner's 32-byte head
-// skip: the pattern is the n random bytes twice over, 2n bytes long, and the scan looks for its second
-// half, which is the secret itself. The caller passes the second half to the operation and wipes the whole.
-func residueProbeRepeated(t *testing.T, n int) (*residue.Probe, []byte) {
+// residueProbeKeyTail is residueProbe for a 32-byte key. The scanner skips the first 32
+// bytes of its pattern, and glibc overwrites the first 16 bytes of every chunk it frees, so a search for the
+// whole key misses a copy left in freed memory. The pattern is therefore 32 random filler bytes followed by
+// the key's last n-16 bytes, and the scan looks for those: a copy of the key, live or freed, is found by its
+// tail. The returned key is 16 random bytes and that tail; the caller passes it to the operation and wipes
+// it. The filler is never written outside the probe.
+func residueProbeKeyTail(t *testing.T, n int) (*residue.Probe, []byte) {
 	t.Helper()
-	if n > 32 || 2*n <= 32 {
-		t.Fatalf("residueProbeRepeated(%d): want 16 < n <= 32", n)
+	if n != 32 {
+		t.Fatalf("residueProbeKeyTail(%d): only 32-byte keys (a 16-byte tail)", n)
 	}
 	if !testPlainOpenSSLMem() {
 		t.Fatal("CRYPTO_set_mem_functions refused the plain allocator")
 	}
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
-	m := make([]byte, 2*n)
-	if _, err := rand.Read(m[:n]); err != nil {
+	tail := n - 16
+	m := make([]byte, 32+tail)
+	if _, err := rand.Read(m); err != nil {
 		t.Fatal(err)
 	}
-	copy(m[n:], m[:n])
 	p := residue.New(t, m)
-	secret := make([]byte, 2*n)
-	p.Plain(secret)
-	return p, secret
+	plain := make([]byte, 32+tail)
+	p.Plain(plain)
+	key := make([]byte, n)
+	if _, err := rand.Read(key[:16]); err != nil {
+		t.Fatal(err)
+	}
+	copy(key[16:], plain[32:])
+	Zero(plain)
+	return p, key
 }
 
 // residueCheck wipes the caller's secret and every output, signals the thread, runs the GC and fails on any
@@ -140,10 +149,9 @@ func TestResidueMACKeyAfterClose(t *testing.T) {
 		if !residue.RunInChild(t) {
 			return
 		}
-		// An AES-256 key is 32 bytes, the scanner's head skip: the pattern is the key twice over (see
-		// residueProbeRepeated), and the MAC gets the second half.
-		p, both := residueProbeRepeated(t, 32)
-		key := both[32:]
+		// An AES-256 key is 32 bytes, as long as the scanner's head skip: the probe looks for its last 16
+		// bytes (residueProbeKeyTail), which also finds a copy whose head a free overwrote.
+		p, key := residueProbeKeyTail(t, 32)
 		m, err := Default.NewMAC(CMAC, key, MACParams{Cipher: AES256CBC})
 		if err != nil {
 			t.Fatal(err)
@@ -153,6 +161,6 @@ func TestResidueMACKeyAfterClose(t *testing.T) {
 		if err := m.Close(); err != nil {
 			t.Fatal(err)
 		}
-		residueCheck(t, p, "CMAC-AES256 key after Close", both, tag)
+		residueCheck(t, p, "CMAC-AES256 key after Close", key, tag)
 	})
 }

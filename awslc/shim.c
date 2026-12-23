@@ -491,6 +491,28 @@ static const EVP_CIPHER *mac_cmac_cipher(int alg) {
   }
 }
 
+// cmac_free wipes a CMAC context's AES key schedule and frees the context. CMAC_CTX_free cleanses the
+// subkeys and the partial block, but the key schedule sits in the inner cipher ctx's cipher_data, which
+// AWS-LC frees without a cleanse of its own (EVP_CIPHER_CTX_cleanup), relying on OPENSSL_free's wipe (F-06,
+// open). An AES-256 schedule begins with the raw key, so the shim overwrites it first, through the public API:
+// keying the same cipher again with an all-zero key rewrites the schedule in place. With AWS-LC's free made
+// a plain free, TestResidueMACKeyAfterClose found two copies of the key's tail without this (the MAC's and
+// Sum's copy) and none with it.
+static void cmac_free(CMAC_CTX *c) {
+  if (c == NULL) {
+    return;
+  }
+  EVP_CIPHER_CTX *cc = CMAC_CTX_get0_cipher_ctx(c);
+  if (cc != NULL && EVP_CIPHER_CTX_cipher(cc) != NULL) {
+    static const uint8_t zero[EVP_MAX_KEY_LENGTH] = {0};
+    ERR_set_mark();
+    if (!EVP_EncryptInit_ex(cc, NULL, NULL, zero, NULL)) {
+      ERR_pop_to_mark();  // cannot fail for an initialised AES ctx; drop only what this call may have added
+    }
+  }
+  CMAC_CTX_free(c);
+}
+
 awslc_res awslc_mac_new(int kind, int alg, const uint8_t *key, size_t keylen, void **out, size_t *size,
                         size_t *block) {
   AWSLC_BEGIN(res);
@@ -520,7 +542,7 @@ awslc_res awslc_mac_new(int kind, int alg, const uint8_t *key, size_t keylen, vo
     }
     ctx = CMAC_CTX_new();
     if (ctx == NULL || !CMAC_Init(ctx, key, keylen, c, NULL)) {
-      CMAC_CTX_free(ctx);
+      cmac_free(ctx);
       goto out;
     }
     *size = 16;
@@ -568,7 +590,7 @@ awslc_res awslc_mac_sum(int kind, const void *ctx, uint8_t *out, size_t cap) {
       res.outlen = len;
       res.rc = AWSLC_OK;
     }
-    CMAC_CTX_free(tmp);  // cleanses the subkeys and block; its copy of the key schedule is freed by AWS-LC
+    cmac_free(tmp);  // the copy holds the key schedule too
   }
 out:
   AWSLC_END(res);
@@ -595,10 +617,7 @@ void awslc_mac_free(int kind, void *ctx) {
   if (kind == AWSLC_MAC_HMAC) {
     HMAC_CTX_free((HMAC_CTX *)ctx);
   } else if (kind == AWSLC_MAC_CMAC) {
-    // CMAC_CTX_free cleanses the subkeys and the partial block; the AES key schedule sits in the cipher
-    // ctx's cipher_data, which AWS-LC allocated and frees with OPENSSL_free (the struct that would give its
-    // size is internal). TestResidueMACKeyAfterClose checks that no copy of the key is left.
-    CMAC_CTX_free((CMAC_CTX *)ctx);
+    cmac_free((CMAC_CTX *)ctx);  // overwrites the AES key schedule, then CMAC_CTX_free
   }
 }
 
