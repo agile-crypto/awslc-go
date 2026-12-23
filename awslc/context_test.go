@@ -42,7 +42,12 @@ func TestClosedContextReturnsErrClosed(t *testing.T) {
 			for j := 1; j < mt.NumIn(); j++ {
 				in = append(in, reflect.Zero(mt.In(j)))
 			}
-			out := m.Func.Call(in)
+			var out []reflect.Value
+			if mt.IsVariadic() {
+				out = m.Func.CallSlice(in) // a variadic method (GenerateKey) takes its last argument as a slice
+			} else {
+				out = m.Func.Call(in)
+			}
 			last := out[len(out)-1]
 			errV, ok := last.Interface().(error)
 			if !ok || !errors.Is(errV, ErrClosed) {

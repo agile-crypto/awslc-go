@@ -53,4 +53,28 @@
 // Algorithm names are closed enums (DigestName, CipherName, MACName, KeyAlgorithm, Curve) with ossl-go's
 // constant names; Parse*Name reads them from configuration and refuses names this AWS-LC release does not
 // have.
+//
+// # Keys and encodings
+//
+// A Key is RSA (2048 to 16384 bits), EC (P-224, P-256, P-384, P-521), Ed25519 or ML-DSA-44/65/87; X25519
+// and ML-KEM keys come with key agreement and KEMs. Key encodings are byte-identical to ossl-go's and
+// OpenSSL 3.5's for the same key: PKCS#8 (EVP_marshal_private_key), SEC1 (EC_KEY_marshal_private_key with
+// the key's own encoding flags, so a key parsed without publicKey is re-emitted without it, as ossl-go
+// does), SPKI and raw. An ML-DSA key is written in OpenSSL 3.5's default PKCS#8 form, seed and expanded key
+// (AWS-LC's own form is the seed only); one parsed without its seed is written with the expanded key only,
+// as OpenSSL does. Every ML-DSA form OpenSSL writes is read. Parsed DER is read in place, and private-key
+// output is wiped in C after its one copy into the returned slice; PEM text (encoding/pem) may leave Go
+// copies of the key, so Zero it when done.
+//
+// The parsers differ from ossl-go's in four ways, all deliberate:
+//
+//  1. A public key that does not match the private key is rejected (Ed25519 PKCS#8 v2 with its public
+//     key, EC SEC1 with publicKey); ossl-go accepts it.
+//  2. A key parsed from SEC1 with explicit curve parameters is re-emitted with the named curve (121 bytes
+//     for P-256); ossl-go re-emits it with the explicit parameters (364 bytes).
+//  3. ParsePKCS8PrivateKey rejects SEC1 bytes; ossl-go's accepts them.
+//  4. ParseSEC1PrivateKey rejects PKCS#8 bytes; ossl-go's accepts them.
+//
+// SEC1 without curve parameters, which only AWS-LC writes, is rejected, as ossl-go and OpenSSL reject it.
+// Trailing bytes after a DER structure are an error.
 package awslc
