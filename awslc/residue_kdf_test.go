@@ -1,0 +1,158 @@
+//go:build cgo && linux
+
+package awslc
+
+import (
+	"crypto/rand"
+	"runtime"
+	"testing"
+
+	"github.com/agile-crypto/awslc-go/internal/residue"
+)
+
+// The KDF and MAC residue tests (R4), ported from ossl-go#7's TestReproResidueHKDFSecret and
+// TestReproResiduePBKDF2Password. Each runs in its own child process: the secret is a random pattern
+// written into the caller's slice from its masked form; the test runs the operation, zeroes the caller's
+// slice and every returned slice, closes every object, runs runtime.GC() and fails on any copy the
+// scanner finds anywhere in process memory.
+//
+// AWS-LC's OPENSSL_free wipes every allocation itself, which would hide a C copy the shim forgot. So each
+// child first makes OPENSSL_malloc and OPENSSL_free plain malloc and free (testPlainOpenSSLMem, as
+// TestResidueScannerFindsPlantedCopy does): then a copy is gone only if the binding, or AWS-LC's own code
+// path, wiped it explicitly. After the operation the thread signals itself, so that whatever the call left in
+// registers is saved on its signal stack, which the scanner reads.
+
+// residueProbe starts a residue child: plain AWS-LC allocator, the goroutine locked to its thread, a probe for
+// an n-byte random pattern and the caller's slice holding it.
+func residueProbe(t *testing.T, n int) (*residue.Probe, []byte) {
+	t.Helper()
+	if !testPlainOpenSSLMem() {
+		t.Fatal("CRYPTO_set_mem_functions refused the plain allocator")
+	}
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
+	m := make([]byte, n)
+	if _, err := rand.Read(m); err != nil {
+		t.Fatal(err)
+	}
+	p := residue.New(t, m)
+	secret := make([]byte, n)
+	p.Plain(secret)
+	return p, secret
+}
+
+// residueProbeRepeated is residueProbe for a secret of n <= 32 bytes, shorter than the scanner's 32-byte head
+// skip: the pattern is the n random bytes twice over, 2n bytes long, and the scan looks for its second
+// half, which is the secret itself. The caller passes the second half to the operation and wipes the whole.
+func residueProbeRepeated(t *testing.T, n int) (*residue.Probe, []byte) {
+	t.Helper()
+	if n > 32 || 2*n <= 32 {
+		t.Fatalf("residueProbeRepeated(%d): want 16 < n <= 32", n)
+	}
+	if !testPlainOpenSSLMem() {
+		t.Fatal("CRYPTO_set_mem_functions refused the plain allocator")
+	}
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
+	m := make([]byte, 2*n)
+	if _, err := rand.Read(m[:n]); err != nil {
+		t.Fatal(err)
+	}
+	copy(m[n:], m[:n])
+	p := residue.New(t, m)
+	secret := make([]byte, 2*n)
+	p.Plain(secret)
+	return p, secret
+}
+
+// residueCheck wipes the caller's secret and every output, signals the thread, runs the GC and fails on any
+// copy left.
+func residueCheck(t *testing.T, p *residue.Probe, what string, secret []byte, outs ...[]byte) {
+	t.Helper()
+	testSignalSelf()
+	Zero(secret)
+	for _, o := range outs {
+		Zero(o)
+	}
+	runtime.GC()
+	if hits := p.Count(t); len(hits) != 0 {
+		t.Fatalf("%s: %d copies left in process memory after the caller wiped its slice and closed every object: %v", what, len(hits), hits)
+	}
+	t.Logf("%s: no copy left after the caller wiped its slice", what)
+}
+
+func TestResidueHKDFSecret(t *testing.T) {
+	if !residue.RunInChild(t) {
+		return
+	}
+	p, secret := residueProbe(t, 64)
+	out, err := Default.HKDF(SHA256, secret, []byte("salt"), []byte("info"), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	residueCheck(t, p, "HKDF input key", secret, out)
+}
+
+func TestResiduePBKDF2Password(t *testing.T) {
+	if !residue.RunInChild(t) {
+		return
+	}
+	p, secret := residueProbe(t, 64)
+	out, err := Default.PBKDF2(SHA256, secret, []byte("salt"), 1000, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	residueCheck(t, p, "PBKDF2 password", secret, out)
+}
+
+func TestResidueScryptPassword(t *testing.T) {
+	if !residue.RunInChild(t) {
+		return
+	}
+	p, secret := residueProbe(t, 64)
+	out, err := Default.Scrypt(secret, []byte("salt"), 1024, 8, 1, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	residueCheck(t, p, "scrypt password", secret, out)
+}
+
+// TestResidueMACKeyAfterClose checks R4's "no Go copy of a MAC key": an HMAC-SHA256 key and a CMAC-AES256
+// key after NewMAC, one Sum and Close.
+func TestResidueMACKeyAfterClose(t *testing.T) {
+	t.Run("HMAC-SHA256", func(t *testing.T) {
+		if !residue.RunInChild(t) {
+			return
+		}
+		p, key := residueProbe(t, 64)
+		m, err := Default.NewMAC(HMAC, key, MACParams{Digest: SHA256})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Write([]byte("message"))
+		tag := m.Sum(nil)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		residueCheck(t, p, "HMAC-SHA256 key after Close", key, tag)
+	})
+	t.Run("CMAC-AES256", func(t *testing.T) {
+		if !residue.RunInChild(t) {
+			return
+		}
+		// An AES-256 key is 32 bytes, the scanner's head skip: the pattern is the key twice over (see
+		// residueProbeRepeated), and the MAC gets the second half.
+		p, both := residueProbeRepeated(t, 32)
+		key := both[32:]
+		m, err := Default.NewMAC(CMAC, key, MACParams{Cipher: AES256CBC})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Write([]byte("message"))
+		tag := m.Sum(nil)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		residueCheck(t, p, "CMAC-AES256 key after Close", both, tag)
+	})
+}

@@ -78,7 +78,10 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestSecureBufferBalance TestSecureBufferGuardPagesFault TestSecureBufferLockedAndNoDump \
 	TestSecureBufferWipedOnClose TestSecureBufferMlockFailureIsError TestSecureBufferViewOutlivesHandle \
 	TestSecureBufferDroppedStaysMapped \
-	TestDigestKAT TestSHA3KAT TestSHAKEKAT TestSumDoesNotChangeState TestXOFNotEmpty
+	TestDigestKAT TestSHA3KAT TestSHAKEKAT TestSumDoesNotChangeState TestXOFNotEmpty \
+	TestHMACKAT TestCMACKAT TestHKDFKAT TestPBKDF2KAT TestScryptKAT TestSSKDFKAT TestKBKDFKAT TestKDFCostBounds \
+	TestMACResetKeepsKey TestKDFSecretsCrossInOneCall TestKDFRunsOnCallingThread \
+	TestResidueHKDFSecret TestResiduePBKDF2Password TestResidueScryptPassword TestResidueMACKeyAfterClose
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \

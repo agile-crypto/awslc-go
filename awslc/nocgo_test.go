@@ -51,3 +51,23 @@ func TestNoCgoDigestReturnsErrUnavailable(t *testing.T) {
 		t.Errorf("DigestXOF = %x, %v", out, err)
 	}
 }
+
+// TestNoCgoMACKDFReturnErrUnavailable checks the MAC and KDF mirrors of the CGO_ENABLED=0 build.
+func TestNoCgoMACKDFReturnErrUnavailable(t *testing.T) {
+	if m, err := Default.NewMAC(HMAC, []byte("k"), MACParams{Digest: SHA256}); m != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("NewMAC = %v, %v", m, err)
+	}
+	for name, call := range map[string]func() ([]byte, error){
+		"HKDF":        func() ([]byte, error) { return Default.HKDF(SHA256, []byte("s"), nil, nil, 32) },
+		"HKDFExpand":  func() ([]byte, error) { return Default.HKDFExpand(SHA256, []byte("s"), nil, 32) },
+		"PBKDF2":      func() ([]byte, error) { return Default.PBKDF2(SHA256, []byte("p"), nil, 1, 32) },
+		"Scrypt":      func() ([]byte, error) { return Default.Scrypt([]byte("p"), nil, 16, 1, 1, 32) },
+		"SSKDFDigest": func() ([]byte, error) { return Default.SSKDFDigest(SHA256, []byte("s"), nil, 32) },
+		"SSKDFHMAC":   func() ([]byte, error) { return Default.SSKDFHMAC(SHA256, []byte("s"), nil, nil, 32) },
+		"KBKDF":       func() ([]byte, error) { return Default.KBKDF(SHA256, []byte("s"), nil, 32) },
+	} {
+		if out, err := call(); out != nil || !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s = %x, %v", name, out, err)
+		}
+	}
+}

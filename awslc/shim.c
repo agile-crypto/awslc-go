@@ -5,11 +5,15 @@
 #include "shim.h"
 
 #include <openssl/bn.h>
+#include <openssl/cmac.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/hkdf.h>
+#include <openssl/hmac.h>
+#include <openssl/kdf.h>
 #include <openssl/mem.h>
 #include <openssl/nid.h>
 #include <openssl/obj.h>
@@ -472,5 +476,213 @@ awslc_res awslc_digest_xof_oneshot(int id, const uint8_t *p, size_t n, uint8_t *
 out:
   EVP_MD_CTX_cleanse(&ctx);
   EVP_MD_CTX_cleanup(&ctx);
+  AWSLC_END(res);
+}
+
+// ---- MACs ----
+
+// mac_cmac_cipher is the CBC cipher CMAC_Init takes for a CMAC over cipher id alg: AES-128/192/256-CBC.
+static const EVP_CIPHER *mac_cmac_cipher(int alg) {
+  switch (alg) {
+    case 7: return EVP_aes_128_cbc();
+    case 8: return EVP_aes_192_cbc();
+    case 9: return EVP_aes_256_cbc();
+    default: return NULL;
+  }
+}
+
+awslc_res awslc_mac_new(int kind, int alg, const uint8_t *key, size_t keylen, void **out, size_t *size,
+                        size_t *block) {
+  AWSLC_BEGIN(res);
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  if (kind == AWSLC_MAC_HMAC) {
+    const EVP_MD *md = awslc_digest(alg);
+    HMAC_CTX *ctx = NULL;
+    if (md == NULL || (EVP_MD_flags(md) & EVP_MD_FLAG_XOF)) {
+      goto out;
+    }
+    ctx = HMAC_CTX_new();
+    // A zero-length key is passed as a non-NULL pointer: HMAC_Init_ex reads NULL as "reuse the old key".
+    static const uint8_t empty = 0;
+    if (ctx == NULL || !HMAC_Init_ex(ctx, keylen > 0 ? key : &empty, keylen, md, NULL)) {
+      HMAC_CTX_free(ctx);  // HMAC_CTX_cleanup cleanses the whole struct
+      goto out;
+    }
+    *size = EVP_MD_size(md);
+    *block = EVP_MD_block_size(md);
+    *out = ctx;
+  } else if (kind == AWSLC_MAC_CMAC) {
+    const EVP_CIPHER *c = mac_cmac_cipher(alg);
+    CMAC_CTX *ctx = NULL;
+    if (c == NULL || keylen != EVP_CIPHER_key_length(c)) {
+      goto out;
+    }
+    ctx = CMAC_CTX_new();
+    if (ctx == NULL || !CMAC_Init(ctx, key, keylen, c, NULL)) {
+      CMAC_CTX_free(ctx);
+      goto out;
+    }
+    *size = 16;
+    *block = 16;
+    *out = ctx;
+  } else {
+    goto out;
+  }
+  res.rc = AWSLC_OK;
+out:
+  AWSLC_END(res);
+}
+
+awslc_res awslc_mac_update(int kind, void *ctx, const uint8_t *p, size_t n) {
+  AWSLC_BEGIN(res);
+  int ok = 0;
+  if (kind == AWSLC_MAC_HMAC) {
+    ok = HMAC_Update((HMAC_CTX *)ctx, p, n);
+  } else if (kind == AWSLC_MAC_CMAC) {
+    ok = CMAC_Update((CMAC_CTX *)ctx, p, n);
+  }
+  res.rc = ok ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+awslc_res awslc_mac_sum(int kind, const void *ctx, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  res.rc = AWSLC_FAIL;
+  if (cap < EVP_MAX_MD_SIZE) {
+    goto out;
+  }
+  if (kind == AWSLC_MAC_HMAC) {
+    HMAC_CTX tmp;
+    HMAC_CTX_init(&tmp);
+    unsigned int len = 0;
+    if (HMAC_CTX_copy_ex(&tmp, (const HMAC_CTX *)ctx) && HMAC_Final(&tmp, out, &len)) {
+      res.outlen = len;
+      res.rc = AWSLC_OK;
+    }
+    HMAC_CTX_cleanup(&tmp);  // cleanses the whole struct: key pads and state
+  } else if (kind == AWSLC_MAC_CMAC) {
+    CMAC_CTX *tmp = CMAC_CTX_new();
+    size_t len = 0;
+    if (tmp != NULL && CMAC_CTX_copy(tmp, (const CMAC_CTX *)ctx) && CMAC_Final(tmp, out, &len)) {
+      res.outlen = len;
+      res.rc = AWSLC_OK;
+    }
+    CMAC_CTX_free(tmp);  // cleanses the subkeys and block; its copy of the key schedule is freed by AWS-LC
+  }
+out:
+  AWSLC_END(res);
+}
+
+awslc_res awslc_mac_reset(int kind, void *ctx) {
+  AWSLC_BEGIN(res);
+  int ok = 0;
+  if (kind == AWSLC_MAC_HMAC) {
+    // F-04: a NULL key with the same (NULL) digest reuses the installed key (crypto/fipsmodule/hmac/hmac.c,
+    // HMAC_Init_ex); TestMACResetKeepsKey checks it against RFC 4231.
+    ok = HMAC_Init_ex((HMAC_CTX *)ctx, NULL, 0, NULL, NULL);
+  } else if (kind == AWSLC_MAC_CMAC) {
+    ok = CMAC_Reset((CMAC_CTX *)ctx);
+  }
+  res.rc = ok ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+void awslc_mac_free(int kind, void *ctx) {
+  if (ctx == NULL) {
+    return;
+  }
+  if (kind == AWSLC_MAC_HMAC) {
+    HMAC_CTX_free((HMAC_CTX *)ctx);
+  } else if (kind == AWSLC_MAC_CMAC) {
+    // CMAC_CTX_free cleanses the subkeys and the partial block; the AES key schedule sits in the cipher
+    // ctx's cipher_data, which AWS-LC allocated and frees with OPENSSL_free (the struct that would give its
+    // size is internal). TestResidueMACKeyAfterClose checks that no copy of the key is left.
+    CMAC_CTX_free((CMAC_CTX *)ctx);
+  }
+}
+
+// ---- KDFs ----
+
+// kdf_md is the digest for a KDF: any non-XOF digest id.
+static const EVP_MD *kdf_md(int id) {
+  const EVP_MD *md = awslc_digest(id);
+  if (md == NULL || (EVP_MD_flags(md) & EVP_MD_FLAG_XOF)) {
+    return NULL;
+  }
+  return md;
+}
+
+#define KDF_FINISH(res, ok, out, n) \
+  do {                              \
+    if (ok) {                       \
+      (res).rc = AWSLC_OK;          \
+      (res).outlen = (n);           \
+    } else {                        \
+      (res).rc = AWSLC_FAIL;        \
+      OPENSSL_cleanse((out), (n));  \
+    }                               \
+  } while (0)
+
+awslc_res awslc_hkdf(int md, const uint8_t *secret, size_t secret_len, const uint8_t *salt, size_t salt_len,
+                     const uint8_t *info, size_t info_len, uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *m = kdf_md(md);
+  int ok = m != NULL && HKDF(out, n, m, secret, secret_len, salt, salt_len, info, info_len);
+  KDF_FINISH(res, ok, out, n);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_hkdf_expand(int md, const uint8_t *prk, size_t prk_len, const uint8_t *info, size_t info_len,
+                            uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *m = kdf_md(md);
+  int ok = m != NULL && HKDF_expand(out, n, m, prk, prk_len, info, info_len);
+  KDF_FINISH(res, ok, out, n);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_pbkdf2(int md, const uint8_t *password, size_t password_len, const uint8_t *salt,
+                       size_t salt_len, uint32_t iterations, uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *m = kdf_md(md);
+  int ok = m != NULL &&
+           PKCS5_PBKDF2_HMAC((const char *)password, password_len, salt, salt_len, iterations, m, n, out);
+  KDF_FINISH(res, ok, out, n);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_scrypt(const uint8_t *password, size_t password_len, const uint8_t *salt, size_t salt_len,
+                       uint64_t N, uint64_t r, uint64_t p, size_t max_mem, uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  int ok = EVP_PBE_scrypt((const char *)password, password_len, salt, salt_len, N, r, p, max_mem, out, n);
+  KDF_FINISH(res, ok, out, n);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_sskdf_digest(int md, const uint8_t *secret, size_t secret_len, const uint8_t *info,
+                             size_t info_len, uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *m = kdf_md(md);
+  int ok = m != NULL && SSKDF_digest(out, n, m, secret, secret_len, info, info_len);
+  KDF_FINISH(res, ok, out, n);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_sskdf_hmac(int md, const uint8_t *secret, size_t secret_len, const uint8_t *info,
+                           size_t info_len, const uint8_t *salt, size_t salt_len, uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *m = kdf_md(md);
+  int ok = m != NULL && SSKDF_hmac(out, n, m, secret, secret_len, info, info_len, salt, salt_len);
+  KDF_FINISH(res, ok, out, n);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_kbkdf_ctr_hmac(int md, const uint8_t *secret, size_t secret_len, const uint8_t *info,
+                               size_t info_len, uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *m = kdf_md(md);
+  int ok = m != NULL && KBKDF_ctr_hmac(out, n, m, secret, secret_len, info, info_len);
+  KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
