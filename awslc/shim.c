@@ -339,3 +339,138 @@ int awslc_name_info(int kind, int id, int *nid, int *size, const char **sn) {
   *sn = OBJ_nid2sn(*nid);
   return *nid != NID_undef;
 }
+
+// ---- Digests ----
+
+awslc_res awslc_hash_new(int id, EVP_MD_CTX **out, size_t *size, size_t *block) {
+  AWSLC_BEGIN(res);
+  *out = NULL;
+  const EVP_MD *md = awslc_digest(id);
+  EVP_MD_CTX *ctx = NULL;
+  res.rc = AWSLC_FAIL;
+  if (md == NULL) {
+    goto out;
+  }
+  ctx = EVP_MD_CTX_new();
+  if (ctx == NULL || !EVP_DigestInit_ex(ctx, md, NULL)) {
+    goto out;
+  }
+  *size = EVP_MD_size(md);
+  *block = EVP_MD_block_size(md);
+  *out = ctx;
+  ctx = NULL;
+  res.rc = AWSLC_OK;
+out:
+  EVP_MD_CTX_free(ctx);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_hash_update(EVP_MD_CTX *ctx, const uint8_t *p, size_t n) {
+  AWSLC_BEGIN(res);
+  res.rc = EVP_DigestUpdate(ctx, p, n) ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+// hash_final finalises a stack copy of ctx: n == 0 for a fixed-length digest into out (cap bytes), else n
+// bytes of XOF output. The copy is wiped whatever happens, and ctx is not changed.
+static awslc_res hash_final(const EVP_MD_CTX *ctx, uint8_t *out, size_t cap, size_t n) {
+  AWSLC_BEGIN(res);
+  EVP_MD_CTX tmp;
+  EVP_MD_CTX_init(&tmp);
+  res.rc = AWSLC_FAIL;
+  if (!EVP_MD_CTX_copy_ex(&tmp, ctx)) {
+    goto out;
+  }
+  if (n == 0) {
+    unsigned int len = 0;
+    if (cap < EVP_MAX_MD_SIZE || !EVP_DigestFinal_ex(&tmp, out, &len)) {
+      goto out;
+    }
+    res.outlen = len;
+  } else {
+    if (!EVP_DigestFinalXOF(&tmp, out, n)) {
+      goto out;
+    }
+    res.outlen = n;
+  }
+  res.rc = AWSLC_OK;
+out:
+  EVP_MD_CTX_cleanse(&tmp);
+  EVP_MD_CTX_cleanup(&tmp);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_hash_sum(const EVP_MD_CTX *ctx, uint8_t *out, size_t cap) { return hash_final(ctx, out, cap, 0); }
+
+awslc_res awslc_hash_xof(const EVP_MD_CTX *ctx, uint8_t *out, size_t n) {
+  if (n == 0) {
+    AWSLC_BEGIN(res);
+    res.rc = AWSLC_FAIL;
+    AWSLC_END(res);
+  }
+  return hash_final(ctx, out, 0, n);
+}
+
+awslc_res awslc_hash_reset(EVP_MD_CTX *ctx, int id) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *md = awslc_digest(id);
+  res.rc = AWSLC_FAIL;
+  if (md == NULL) {
+    goto out;
+  }
+  // Wipe and free the old state first (EVP_MD_CTX_cleanse leaves ctx freshly initialised), so nothing of
+  // the previous message is left in memory the new one does not overwrite.
+  EVP_MD_CTX_cleanse(ctx);
+  res.rc = EVP_DigestInit_ex(ctx, md, NULL) ? AWSLC_OK : AWSLC_FAIL;
+out:
+  AWSLC_END(res);
+}
+
+void awslc_hash_free(EVP_MD_CTX *ctx) {
+  if (ctx == NULL) {
+    return;
+  }
+  EVP_MD_CTX_cleanse(ctx);
+  EVP_MD_CTX_free(ctx);
+}
+
+awslc_res awslc_digest_oneshot(int id, const uint8_t *p, size_t n, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *md = awslc_digest(id);
+  EVP_MD_CTX ctx;
+  EVP_MD_CTX_init(&ctx);
+  unsigned int len = 0;
+  res.rc = AWSLC_FAIL;
+  if (md == NULL || (EVP_MD_flags(md) & EVP_MD_FLAG_XOF) || cap < EVP_MAX_MD_SIZE) {
+    goto out;
+  }
+  if (!EVP_DigestInit_ex(&ctx, md, NULL) || !EVP_DigestUpdate(&ctx, p, n) || !EVP_DigestFinal_ex(&ctx, out, &len)) {
+    goto out;
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  EVP_MD_CTX_cleanse(&ctx);
+  EVP_MD_CTX_cleanup(&ctx);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_digest_xof_oneshot(int id, const uint8_t *p, size_t n, uint8_t *out, size_t outn) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *md = awslc_digest(id);
+  EVP_MD_CTX ctx;
+  EVP_MD_CTX_init(&ctx);
+  res.rc = AWSLC_FAIL;
+  if (md == NULL || !(EVP_MD_flags(md) & EVP_MD_FLAG_XOF) || outn == 0) {
+    goto out;
+  }
+  if (!EVP_DigestInit_ex(&ctx, md, NULL) || !EVP_DigestUpdate(&ctx, p, n) || !EVP_DigestFinalXOF(&ctx, out, outn)) {
+    goto out;
+  }
+  res.outlen = outn;
+  res.rc = AWSLC_OK;
+out:
+  EVP_MD_CTX_cleanse(&ctx);
+  EVP_MD_CTX_cleanup(&ctx);
+  AWSLC_END(res);
+}

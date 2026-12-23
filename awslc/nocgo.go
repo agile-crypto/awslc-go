@@ -41,3 +41,47 @@ func (b *SecureBuffer) Close() error { return nil }
 
 // Zero overwrites b with zeros.
 func Zero(b []byte) { clear(b) }
+
+// Hash is unavailable in a build without cgo.
+type Hash struct{}
+
+// NewHash returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) NewHash(name DigestName) (*Hash, error) {
+	return nil, c.open(func() error { return ErrUnavailable })
+}
+
+// IsXOF returns false.
+func (h *Hash) IsXOF() bool { return false }
+
+// Name returns 0.
+func (h *Hash) Name() DigestName { return 0 }
+
+// Size returns 0.
+func (h *Hash) Size() int { return 0 }
+
+// BlockSize returns 0.
+func (h *Hash) BlockSize() int { return 0 }
+
+// Write returns ErrUnavailable.
+func (h *Hash) Write(p []byte) (int, error) { return 0, ErrUnavailable }
+
+// Sum returns b unchanged.
+func (h *Hash) Sum(b []byte) []byte { return b }
+
+// SumXOF returns ErrUnavailable.
+func (h *Hash) SumXOF(n int) ([]byte, error) { return nil, ErrUnavailable }
+
+// Reset does nothing.
+func (h *Hash) Reset() {}
+
+// Err returns ErrUnavailable.
+func (h *Hash) Err() error { return ErrUnavailable }
+
+// Close returns nil.
+func (h *Hash) Close() error { return nil }
+
+// Digest returns ErrUnavailable in a build without cgo.
+func Digest(name DigestName, data []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// DigestXOF returns ErrUnavailable in a build without cgo.
+func DigestXOF(name DigestName, data []byte, n int) ([]byte, error) { return nil, ErrUnavailable }

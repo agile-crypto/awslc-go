@@ -38,3 +38,16 @@ func TestNoCgoReturnsErrUnavailable(t *testing.T) {
 		t.Errorf("ParseDigestName = %v, %v", d, err)
 	}
 }
+
+// TestNoCgoDigestReturnsErrUnavailable checks the digest mirrors of the CGO_ENABLED=0 build.
+func TestNoCgoDigestReturnsErrUnavailable(t *testing.T) {
+	if h, err := Default.NewHash(SHA256); h != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("NewHash = %v, %v", h, err)
+	}
+	if out, err := Digest(SHA256, nil); out != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("Digest = %x, %v", out, err)
+	}
+	if out, err := DigestXOF(SHAKE128, nil, 16); out != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("DigestXOF = %x, %v", out, err)
+	}
+}

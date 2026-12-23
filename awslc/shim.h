@@ -142,4 +142,38 @@ const EVP_MD *awslc_digest(int id);
 const EVP_CIPHER *awslc_cipher(int id);
 const EVP_AEAD *awslc_aead(int id);
 
+// ---- Digests (digest.go) ----
+//
+// A Hash owns one EVP_MD_CTX (awslc_hash_new, awslc_hash_free). Sum and SumXOF finalise a copy of it made on
+// the stack, so the Hash's own state never changes, and wipe the copy before they return. The one-shot
+// digests keep their whole context on the stack and wipe it before they return.
+
+// awslc_hash_new allocates an EVP_MD_CTX for digest id and starts it. On success *out is the context and
+// *size, *block are EVP_MD_size and EVP_MD_block_size (size 0 for an XOF).
+awslc_res awslc_hash_new(int id, EVP_MD_CTX **out, size_t *size, size_t *block);
+
+// awslc_hash_update hashes n bytes at p (n may be 0, p then NULL).
+awslc_res awslc_hash_update(EVP_MD_CTX *ctx, const uint8_t *p, size_t n);
+
+// awslc_hash_sum writes the digest of the state in ctx to out (cap bytes, at least EVP_MAX_MD_SIZE) and sets
+// outlen. ctx is not changed.
+awslc_res awslc_hash_sum(const EVP_MD_CTX *ctx, uint8_t *out, size_t cap);
+
+// awslc_hash_xof writes n bytes of XOF output for the state in ctx to out and sets outlen. ctx is not
+// changed.
+awslc_res awslc_hash_xof(const EVP_MD_CTX *ctx, uint8_t *out, size_t n);
+
+// awslc_hash_reset wipes the state in ctx and starts it again for digest id.
+awslc_res awslc_hash_reset(EVP_MD_CTX *ctx, int id);
+
+// awslc_hash_free wipes the digest state in ctx and frees it. NULL is a no-op.
+void awslc_hash_free(EVP_MD_CTX *ctx);
+
+// awslc_digest_oneshot writes digest id of the n bytes at p to out (cap bytes, at least EVP_MAX_MD_SIZE) and
+// sets outlen.
+awslc_res awslc_digest_oneshot(int id, const uint8_t *p, size_t n, uint8_t *out, size_t cap);
+
+// awslc_digest_xof_oneshot writes outn bytes of XOF id over the n bytes at p to out and sets outlen.
+awslc_res awslc_digest_xof_oneshot(int id, const uint8_t *p, size_t n, uint8_t *out, size_t outn);
+
 #endif  // AWSLC_GO_SHIM_H

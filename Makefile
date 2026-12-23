@@ -7,7 +7,7 @@
 #   cgocheck2   all tests under the deep cgo pointer checker
 #   nocgo       build, vet and test the CGO_ENABLED=0 configuration
 #   api-parity  fail if the cgo and CGO_ENABLED=0 builds of ./awslc export different APIs
-#   done-when   run the tests E1-1's Done-when lines name, and fail unless each one reports PASS
+#   done-when   run the tests the Done-when lines of E1-1 and E1-2 name, and fail unless each one reports PASS
 #   vet         go vet
 #   fmt-check   fail if any Go source is not gofmt'd
 #
@@ -70,14 +70,16 @@ fmt-check: ## Fail if any Go source is not gofmt'd
 
 ci: fmt-check vet build test-race cgocheck2 nocgo api-parity done-when ## CI gate
 
-# The tests E1-1's Done-when lines name. done-when runs them by name, verbose, and fails unless each one
+# The tests the Done-when lines name: E1-1's, then E1-2's by step. done-when runs them by name, verbose, and
+# fails unless each one
 # reports "--- PASS", so the CI log of every architecture shows each of them ran and passed (a renamed or
 # skipped test fails the gate instead of silently dropping out).
 DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesDecoded \
 	TestArenaSecretWiped TestResidueScannerFindsPlantedCopy \
 	TestSecureBufferBalance TestSecureBufferGuardPagesFault TestSecureBufferLockedAndNoDump \
 	TestSecureBufferWipedOnClose TestSecureBufferMlockFailureIsError TestSecureBufferViewOutlivesHandle \
-	TestSecureBufferDroppedStaysMapped
+	TestSecureBufferDroppedStaysMapped \
+	TestDigestKAT TestSHA3KAT TestSHAKEKAT TestSumDoesNotChangeState TestXOFNotEmpty
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \
