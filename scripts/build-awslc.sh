@@ -19,8 +19,11 @@
 # Needs: curl, tar, sha256sum, cmake, ninja, a C11/C++ compiler, perl, go, nm and objcopy (binutils).
 #
 # AWSLC_PREFIX must be new, empty, or a directory this script installed into before (it holds the stamp
-# file .awslc-go-build); the script refuses any other directory, and on a rebuild removes only the files it
-# installed.
+# file .awslc-go-build and the inventory .awslc-go-files); the script refuses any other directory. The
+# build installs into a staging tree first; a rebuild then deletes or overwrites only the files the
+# inventory lists, and refuses (exit 2, before any change) when the install would overwrite a file that is
+# not on it. Files a caller adds anywhere under the prefix are never touched.
+# scripts/test-build-awslc.sh checks this.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,11 +39,13 @@ done
 case "$sym" in *[!A-Za-z0-9_]*) echo "build-awslc: bad AWSLC_PREFIX_SYMBOL" >&2; exit 2 ;; esac
 
 prefix="${AWSLC_PREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/awslc-go/$tag-default}"
+case "$prefix" in /*) ;; *) prefix="$PWD/$prefix" ;; esac
 stamp="$prefix/.awslc-go-build"
-# The stamp names the release and the build recipe: a recipe change (here: local symbols renamed) rebuilds.
-recipe=2
+inventory="$prefix/.awslc-go-files"
+# The stamp names the release and the build recipe: a recipe change (here: the install inventory) rebuilds.
+recipe=3
 want="$tag $sha $sym recipe=$recipe"
-if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] && [ -f "$prefix/lib/libcrypto.a" ]; then
+if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] && [ -f "$prefix/lib/libcrypto.a" ] && [ -f "$inventory" ]; then
   echo "build-awslc: $prefix is up to date" >&2
   echo "$prefix"
   exit 0
@@ -53,6 +58,13 @@ if [ -e "$prefix" ] && [ ! -f "$stamp" ]; then
     echo "build-awslc: refusing to install into it; set AWSLC_PREFIX to a new or empty directory" >&2
     exit 2
   fi
+fi
+# A rebuild deletes and overwrites only what the inventory lists. A stamped prefix without one (made by an
+# older recipe, or damaged) cannot tell its files from a caller's: refuse rather than guess.
+if [ -f "$stamp" ] && [ ! -f "$inventory" ]; then
+  echo "build-awslc: $prefix has a stamp but no inventory (.awslc-go-files) of the files this script installed:" >&2
+  echo "build-awslc: refusing to rebuild into it; remove the directory or set AWSLC_PREFIX to a new one" >&2
+  exit 2
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/build-awslc.XXXXXX")
@@ -84,46 +96,43 @@ lib1=$(find "$work/b1" -name libcrypto.a | head -n 1)
 echo "build-awslc: $(wc -l < "$work/symbols.txt") symbols to prefix with ${sym}_" >&2
 
 echo "build-awslc: pass 2 (BORINGSSL_PREFIX=$sym)" >&2
-# Remove only what an earlier run of this script installed (the list below and AWS-LC's install tree:
-# include/openssl, lib/crypto, lib/libcrypto.a); every other file under the prefix stays. The stamp stays
-# too, marked incomplete: the prefix is still ours if this build fails, and never "up to date".
-mkdir -p "$prefix"
-echo "incomplete" > "$stamp"
-rm -f "$prefix/symbols.txt" "$prefix/lib/libcrypto.a" "$prefix/lib/pkgconfig/awslc-go.pc"
-rm -rf "$prefix/include/openssl" "$prefix/lib/crypto"
+# Pass 2 installs into a staging tree (DESTDIR), not into the prefix: every file this script installs is
+# first complete in $stage, and only then copied in, with the inventory of what was copied.
+stage="$work/stage"
 # shellcheck disable=SC2086
 cmake -GNinja -S "$src" -B "$work/b2" $flags -DCMAKE_INSTALL_PREFIX="$prefix" \
   -DBORINGSSL_PREFIX="$sym" -DBORINGSSL_PREFIX_SYMBOLS="$work/symbols.txt" >"$work/b2.log" 2>&1 &&
-  ninja -C "$work/b2" install >>"$work/b2.log" 2>&1 ||
+  DESTDIR="$work/destdir" ninja -C "$work/b2" install >>"$work/b2.log" 2>&1 ||
   { tail -n 40 "$work/b2.log" >&2; exit 1; }
-[ -f "$prefix/lib/libcrypto.a" ] || { echo "build-awslc: no $prefix/lib/libcrypto.a after install" >&2; exit 1; }
-[ -f "$prefix/include/openssl/boringssl_prefix_symbols.h" ] ||
+mv "$work/destdir$prefix" "$stage"
+[ -f "$stage/lib/libcrypto.a" ] || { echo "build-awslc: no lib/libcrypto.a after install" >&2; exit 1; }
+[ -f "$stage/include/openssl/boringssl_prefix_symbols.h" ] ||
   { echo "build-awslc: the prefix header was not installed" >&2; exit 1; }
-# Drop AWS-LC's own pkg-config files: only awslc-go.pc is meant to be found.
-rm -f "$prefix/lib/pkgconfig/libcrypto.pc" "$prefix/lib/pkgconfig/libssl.pc" "$prefix/lib/pkgconfig/aws-lc.pc" \
-  "$prefix/lib/pkgconfig/openssl.pc"
-cp "$work/symbols.txt" "$prefix/symbols.txt"
+# AWS-LC's own pkg-config files are never installed: only awslc-go.pc is meant to be found.
+rm -f "$stage/lib/pkgconfig/libcrypto.pc" "$stage/lib/pkgconfig/libssl.pc" "$stage/lib/pkgconfig/aws-lc.pc" \
+  "$stage/lib/pkgconfig/openssl.pc"
+cp "$work/symbols.txt" "$stage/symbols.txt"
 
 # The prefix list holds global symbols only, so a few file-scope (local) symbols keep their EVP_/RSA_ names
 # (DEFINE_DATA's helpers in crypto/fipsmodule/delocate.h, static functions such as
 # RSA_generate_key_ex_maybe_fips). No other object can bind to a local symbol, but the contract is "no
 # unprefixed EVP_/RSA_/ERR_ symbol", so rename them too. A rename touches only the symbol table: code and
 # relocations refer to symbols by index, not by name.
-nm "$prefix/lib/libcrypto.a" 2>/dev/null |
+nm "$stage/lib/libcrypto.a" 2>/dev/null |
   awk -v p="${sym}_" 'NF >= 2 && $(NF-1) ~ /^[a-z]$/ && $NF ~ /^(EVP|RSA|ERR)_/ { print $NF, p $NF }' |
   sort -u >"$work/local.txt"
 if [ -s "$work/local.txt" ]; then
-  objcopy --redefine-syms="$work/local.txt" "$prefix/lib/libcrypto.a" ||
+  objcopy --redefine-syms="$work/local.txt" "$stage/lib/libcrypto.a" ||
     { echo "build-awslc: renaming the local symbols failed" >&2; exit 1; }
   echo "build-awslc: renamed $(wc -l < "$work/local.txt") local EVP_/RSA_/ERR_ symbols with ${sym}_" >&2
 fi
-left=$(nm "$prefix/lib/libcrypto.a" 2>/dev/null | awk 'NF >= 2 && $NF ~ /^(EVP|RSA|ERR)_/' | wc -l)
+left=$(nm "$stage/lib/libcrypto.a" 2>/dev/null | awk 'NF >= 2 && $NF ~ /^(EVP|RSA|ERR)_/' | wc -l)
 [ "$left" -eq 0 ] || { echo "build-awslc: $left unprefixed EVP_/RSA_/ERR_ symbols left in the archive" >&2; exit 1; }
 
 # The AWS-LC release number without the leading v, as awslc_version_string reports it.
 num=${tag#v}
-mkdir -p "$prefix/lib/pkgconfig"
-cat > "$prefix/lib/pkgconfig/awslc-go.pc" <<EOF
+mkdir -p "$stage/lib/pkgconfig"
+cat > "$stage/lib/pkgconfig/awslc-go.pc" <<EOF
 # Generated by awslc-go scripts/build-awslc.sh from AWSLC_VERSION ($tag, commit $(val AWSLC_COMMIT)).
 prefix=$prefix
 includedir=\${prefix}/include
@@ -136,6 +145,40 @@ Version: $num
 Cflags: -I\${includedir} -DBORINGSSL_PREFIX=$sym
 Libs: \${libdir}/libcrypto.a -lpthread
 EOF
+
+# Install. The inventory lists every file this script installed, one path relative to the prefix per line;
+# it is the only list a rebuild deletes or overwrites from. Files a caller added anywhere under the prefix,
+# inside include/openssl or lib/pkgconfig too, are not on it and are never touched.
+(cd "$stage" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) > "$work/new.txt"
+case "$(cat "$work/new.txt")" in *.awslc-go-*) echo "build-awslc: the install tree has a .awslc-go- file" >&2; exit 1 ;; esac
+: > "$work/old.txt"
+[ ! -f "$inventory" ] || LC_ALL=C sort -u "$inventory" > "$work/old.txt"
+# A path the install writes that exists in the prefix but is not on the inventory is a caller's file:
+# refuse before the prefix is changed.
+LC_ALL=C comm -23 "$work/new.txt" "$work/old.txt" | while IFS= read -r f; do
+  if [ -e "$prefix/$f" ] || [ -L "$prefix/$f" ]; then echo "$f"; fi
+done > "$work/clash.txt"
+if [ -s "$work/clash.txt" ]; then
+  echo "build-awslc: $prefix holds $(wc -l < "$work/clash.txt") file(s) this script did not install at paths it" \
+    "installs, first: $(head -n 1 "$work/clash.txt")" >&2
+  echo "build-awslc: refusing to overwrite them; move them away or set AWSLC_PREFIX to a new directory" >&2
+  exit 2
+fi
+mkdir -p "$prefix"
+# Until the install is complete the stamp says incomplete (never "up to date"), and the inventory lists the
+# old and the new files, so that a run cut short here leaves every file of ours on it.
+echo "incomplete" > "$stamp"
+LC_ALL=C sort -u "$work/old.txt" "$work/new.txt" > "$inventory"
+# Files an earlier run installed and this one does not are removed; then the new files are copied in.
+LC_ALL=C comm -23 "$work/old.txt" "$work/new.txt" | while IFS= read -r f; do
+  rm -f "$prefix/$f"
+done
+while IFS= read -r f; do
+  mkdir -p "$prefix/$(dirname "$f")"
+  rm -f "$prefix/$f"
+  cp -P "$stage/$f" "$prefix/$f"
+done < "$work/new.txt"
+cp "$work/new.txt" "$inventory"
 echo "$want" > "$stamp"
-echo "build-awslc: built $tag into $prefix in $(( $(date +%s) - t0 )) s" >&2
+echo "build-awslc: built $tag into $prefix in $(( $(date +%s) - t0 )) s ($(wc -l < "$inventory") files)" >&2
 echo "$prefix"
