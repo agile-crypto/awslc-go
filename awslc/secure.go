@@ -9,7 +9,6 @@ import "C"
 
 import (
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,11 +19,9 @@ import (
 // in a request must not turn into an out-of-memory kill.
 const maxSecureLen = 64 << 20
 
-// secureLive is the exact balance counter: buffers made and not yet released, by Close or by the cleanup.
+// secureLive is the exact balance counter: buffers made and not yet closed. A buffer dropped without Close
+// stays counted, which is how a test sees the leak (D-16).
 var secureLive atomic.Int64
-
-// secureCleanups counts buffers released by the AddCleanup net instead of Close.
-var secureCleanups atomic.Int64
 
 // SecureBuffer is memory for secrets outside the Go heap: its own mapping with a guard page on each side,
 // locked into RAM (mlock), excluded from core dumps (MADV_DONTDUMP) and, where the kernel supports it, from
@@ -32,16 +29,15 @@ var secureCleanups atomic.Int64
 //
 // SecureBuffer is Linux only; elsewhere NewSecureBuffer returns ErrUnavailable. A buffer that cannot be
 // locked is an error, never a weaker buffer. Bytes is a view of the buffer, valid until Close: do not keep
-// it, and do not append to it (append would copy the secret onto the Go heap).
+// it past Close, and do not append to it (append would copy the secret onto the Go heap).
+//
+// Only Close releases a SecureBuffer. Unlike the binding's other owning types it registers no
+// runtime.AddCleanup net, because a Bytes view does not keep the *SecureBuffer reachable and a net would
+// unmap pages the view still uses. A buffer dropped without Close stays mapped, locked, excluded from core
+// dumps and unwiped until the process exits; leaked buffers count against RLIMIT_MEMLOCK, past which
+// NewSecureBuffer fails.
 type SecureBuffer struct {
-	mu      sync.Mutex
-	data    *C.uint8_t
-	n       int
-	cleanup runtime.Cleanup
-}
-
-// secureState is what the cleanup frees when a SecureBuffer is dropped without Close.
-type secureState struct {
+	mu   sync.Mutex
 	data *C.uint8_t
 	n    int
 }
@@ -63,13 +59,7 @@ func NewSecureBuffer(n int) (*SecureBuffer, error) {
 		return nil, fmt.Errorf("awslc: NewSecureBuffer: locked mapping of %d bytes: %w", n, syscall.Errno(errnum))
 	}
 	secureLive.Add(1)
-	b := &SecureBuffer{data: data, n: n}
-	b.cleanup = runtime.AddCleanup(b, func(s secureState) {
-		C.awslc_secure_free(s.data, C.size_t(s.n), 0)
-		secureLive.Add(-1)
-		secureCleanups.Add(1)
-	}, secureState{data, n})
-	return b, nil
+	return &SecureBuffer{data: data, n: n}, nil
 }
 
 // checkSecureLen refuses a size outside 1..maxSecureLen. It is its own function so that both bounds are
@@ -122,7 +112,6 @@ func (b *SecureBuffer) close(keep bool) error {
 	if b.data == nil {
 		return nil
 	}
-	b.cleanup.Stop()
 	k := C.int(0)
 	if keep {
 		k = 1

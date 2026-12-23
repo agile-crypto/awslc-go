@@ -208,32 +208,107 @@ func TestSecureBufferMlockFailureIsError(t *testing.T) {
 	t.Logf("NewSecureBuffer under RLIMIT_MEMLOCK 1 KiB: %v", err)
 }
 
-// TestSecureBufferCleanupNet drops a buffer without Close: the AddCleanup net must release it (the counter
-// returns to 0) and count that it had to. Close stops the net, which TestSecureBufferBalance covers: there
-// the counter never goes below 0.
-func TestSecureBufferCleanupNet(t *testing.T) {
-	if n := testSecureLive(); n != 0 {
-		t.Fatalf("live = %d at start, want 0", n)
-	}
-	before := secureCleanups.Load()
-	func() {
-		b, err := NewSecureBuffer(16)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b.Bytes()[0] = 1
-	}()
-	deadline := time.Now().Add(10 * time.Second)
-	for testSecureLive() != 0 && time.Now().Before(deadline) {
+// gcLoop runs runtime.GC for at least d, so that any cleanup of an unreachable *SecureBuffer has had its
+// chance to run.
+func gcLoop(d time.Duration) {
+	for deadline := time.Now().Add(d); time.Now().Before(deadline); {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
 	}
-	if n := testSecureLive(); n != 0 {
-		t.Fatalf("live = %d 10 s after the buffer became unreachable, want 0", n)
+}
+
+// TestSecureBufferViewOutlivesHandle drops the *SecureBuffer without Close and keeps only its Bytes view.
+// Bytes is valid until Close and nothing else (D-16): after a GC loop of 2 s every byte of the view must
+// still read the pattern, and the buffer must still be counted live. It runs in a child process because the
+// buffer is never released, and an unmapped view would kill the process.
+func TestSecureBufferViewOutlivesHandle(t *testing.T) {
+	if !residue.RunInChild(t) {
+		return
 	}
-	if got := secureCleanups.Load() - before; got != 1 {
-		t.Fatalf("cleanups ran %d times, want 1", got)
+	const n = 4096 + 17
+	view := func() []byte {
+		b, err := NewSecureBuffer(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := b.Bytes()
+		for i := range v {
+			v[i] = byte(i*7 + 0x5A)
+		}
+		return v
+	}()
+	addr := uintptr(unsafe.Pointer(unsafe.SliceData(view)))
+	gcLoop(2 * time.Second)
+	if !mapped(t, addr) {
+		t.Fatalf("the view's pages at %#x were unmapped while the view is still in use; Close was never called", addr)
 	}
+	bad := 0
+	for i, c := range view {
+		if c != byte(i*7+0x5A) {
+			bad++
+		}
+	}
+	if bad != 0 {
+		t.Fatalf("%d of %d view bytes changed after the handle was dropped; Close was never called", bad, n)
+	}
+	if got := testSecureLive(); got != 1 {
+		t.Fatalf("live = %d with one buffer dropped without Close, want 1", got)
+	}
+	t.Logf("view at %#x: %d bytes intact after a 2 s GC loop, live = 1", addr, n)
+	runtime.KeepAlive(view)
+}
+
+// TestSecureBufferDroppedStaysMapped drops a buffer without Close and keeps no view: after the same GC loop
+// it is still counted live, and its data mapping is still in /proc/self/smaps with every data page locked
+// (D-16). A forgotten Close leaves the buffer locked until the process exits, and the balance counter shows it.
+func TestSecureBufferDroppedStaysMapped(t *testing.T) {
+	if !residue.RunInChild(t) {
+		return
+	}
+	n := 2*os.Getpagesize() + 1
+	addr := func() uintptr {
+		b, err := NewSecureBuffer(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uintptr(unsafe.Pointer(unsafe.SliceData(b.Bytes())))
+	}()
+	gcLoop(2 * time.Second)
+	if got := testSecureLive(); got != 1 {
+		t.Fatalf("live = %d with one buffer dropped without Close, want 1", got)
+	}
+	if !mapped(t, addr) {
+		t.Fatalf("the dropped buffer's data pages at %#x were unmapped; Close was never called", addr)
+	}
+	locked, flags, size := smapsEntry(t, addr)
+	dataKB := testSecureDataLen(n) / 1024
+	if size != dataKB || locked != dataKB {
+		t.Fatalf("dropped buffer's mapping: Size %d kB, Locked %d kB, want both %d kB", size, locked, dataKB)
+	}
+	t.Logf("dropped buffer at %#x: Size %d kB, Locked %d kB, VmFlags %s, live = 1", addr, size, locked,
+		strings.Join(flags, " "))
+}
+
+// mapped reports whether addr lies in a mapping listed in /proc/self/maps.
+func mapped(t *testing.T, addr uintptr) bool {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		r, _, _ := strings.Cut(line, " ")
+		lo, hi, ok := strings.Cut(r, "-")
+		if !ok {
+			continue
+		}
+		l, e1 := strconv.ParseUint(lo, 16, 64)
+		h, e2 := strconv.ParseUint(hi, 16, 64)
+		if e1 == nil && e2 == nil && uint64(addr) >= l && uint64(addr) < h {
+			return true
+		}
+	}
+	return false
 }
 
 // TestZero checks the exported wipe for plain slices.

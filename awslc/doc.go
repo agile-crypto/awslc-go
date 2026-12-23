@@ -27,7 +27,8 @@
 //
 // Close is the contract, as for *os.File: call it when you are done. As a safety net, objects that own C
 // memory register runtime.AddCleanup, which frees what a forgotten Close leaves; Close stops it, so nothing
-// is freed twice.
+// is freed twice. SecureBuffer is the exception: it has no net, because its Bytes view does not keep it
+// reachable, so only Close releases it.
 //
 // # Contexts
 //
@@ -44,7 +45,8 @@
 // excluded from core dumps and from forked children, wiped on Close. It is Linux only: macOS has mlock but
 // no MADV_DONTDUMP, and there NewSecureBuffer returns ErrUnavailable. Locked memory is limited by
 // RLIMIT_MEMLOCK; a buffer that cannot be locked is an error, never a weaker buffer. Bytes is a view that
-// is valid until Close.
+// is valid until Close. A SecureBuffer dropped without Close stays locked, and its secret unwiped, until the
+// process exits: always Close it.
 //
 // # Names
 //

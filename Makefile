@@ -1,19 +1,20 @@
 # awslc-go Makefile
 #
 #   ci          CI entry point (scripts/ci.sh runs it after its preflight):
-#               fmt-check vet build test-race cgocheck2 nocgo api-parity
+#               fmt-check vet build test-race cgocheck2 nocgo api-parity done-when
 #   build       compile every package
 #   test-race   all tests with the race detector
 #   cgocheck2   all tests under the deep cgo pointer checker
 #   nocgo       build, vet and test the CGO_ENABLED=0 configuration
 #   api-parity  fail if the cgo and CGO_ENABLED=0 builds of ./awslc export different APIs
+#   done-when   run the tests E1-1's Done-when lines name, and fail unless each one reports PASS
 #   vet         go vet
 #   fmt-check   fail if any Go source is not gofmt'd
 #
 # The AWS-LC archive comes from scripts/build-awslc.sh. Its awslc-go.pc goes first on PKG_CONFIG_PATH; the
 # system path stays after it, so ossl-go (internal/colink) still finds OpenSSL's libcrypto.
 
-.PHONY: help build test-race cgocheck2 nocgo api-parity vet fmt fmt-check ci
+.PHONY: help build test-race cgocheck2 nocgo api-parity done-when vet fmt fmt-check ci
 
 .DEFAULT_GOAL := help
 
@@ -67,4 +68,23 @@ fmt-check: ## Fail if any Go source is not gofmt'd
 	@unformatted="$$(gofmt -l .)"; \
 	if [ -n "$$unformatted" ]; then echo "not gofmt'd:"; echo "$$unformatted"; exit 1; fi
 
-ci: fmt-check vet build test-race cgocheck2 nocgo api-parity ## CI gate
+ci: fmt-check vet build test-race cgocheck2 nocgo api-parity done-when ## CI gate
+
+# The tests E1-1's Done-when lines name. done-when runs them by name, verbose, and fails unless each one
+# reports "--- PASS", so the CI log of every architecture shows each of them ran and passed (a renamed or
+# skipped test fails the gate instead of silently dropping out).
+DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesDecoded \
+	TestArenaSecretWiped TestResidueScannerFindsPlantedCopy \
+	TestSecureBufferBalance TestSecureBufferGuardPagesFault TestSecureBufferLockedAndNoDump \
+	TestSecureBufferWipedOnClose TestSecureBufferMlockFailureIsError TestSecureBufferViewOutlivesHandle \
+	TestSecureBufferDroppedStaysMapped
+
+done-when: ## Run the Done-when tests by name and fail unless each one passed
+	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \
+	re=$$(echo $(DONE_WHEN_TESTS) | sed 's/ /|/g'); \
+	go test -race -count=1 -v -run "^($$re)$$" ./awslc ./internal/colink > "$$out" 2>&1 || { cat "$$out"; exit 1; }; \
+	missing=0; for t in $(DONE_WHEN_TESTS); do \
+		if grep -q -- "^--- PASS: $$t " "$$out"; then echo "done-when: $$t PASS ($$(go env GOOS)/$$(go env GOARCH))"; \
+		else echo "done-when: $$t did not report PASS"; missing=1; fi; \
+	done; \
+	if [ $$missing -ne 0 ]; then cat "$$out"; exit 1; fi
