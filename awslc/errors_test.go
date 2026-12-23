@@ -122,6 +122,74 @@ func TestErrorTruncatedFlag(t *testing.T) {
 			t.Errorf("%d queued: the next call on the thread returned %v, want nil", c.n, err)
 		}
 	}
+
+	// The drain must leave the queue empty. Counted in the same C call, on the same thread, right after the
+	// drain and before anything clears the queue again (the "After" call above clears it on entry, so it
+	// cannot see what a drain left).
+	for n := 0; n <= 2*8; n++ {
+		in := make([]ErrEntry, n)
+		for i := range in {
+			in[i] = ErrEntry{Lib: libUser, Reason: 100 + i}
+		}
+		left, err := testShimErrorsLeft("Left", in)
+		if left != 0 {
+			t.Errorf("%d queued: %d entries left on the thread's queue after the drain, want 0", n, left)
+		}
+		var e *Error
+		if n == 0 && err != nil || n > 0 && (!errors.As(err, &e) || len(e.Entries) != min(n, 8) || e.Truncated != (n > 8)) {
+			t.Errorf("%d queued: %v, want %d entries, truncated %v", n, err, min(n, 8), n > 8)
+		}
+	}
+}
+
+// TestErrorResultMapping checks resultError for each rc of shim.h, with an entry on the queue every time:
+// AWSLC_OK is nil, AWSLC_VERIFY_FAIL is exactly ErrVerification with no detail (the entry is drained, not
+// reported), and AWSLC_FAIL is an *Error carrying the entry.
+func TestErrorResultMapping(t *testing.T) {
+	if err := testResult("Map", testRcOK, libCipher, reasonCipherBadDecrypt); err != nil {
+		t.Errorf("rc AWSLC_OK = %v, want nil", err)
+	}
+	err := testResult("Map", testRcVerifyFail, libCipher, reasonCipherBadDecrypt)
+	if err != ErrVerification {
+		t.Errorf("rc AWSLC_VERIFY_FAIL = %v (%T), want exactly ErrVerification", err, err)
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		t.Errorf("rc AWSLC_VERIFY_FAIL carries detail %v, want none", e)
+	}
+	err = testResult("Map", testRcFail, libCipher, reasonCipherBadDecrypt)
+	if !errors.As(err, &e) || e.Op != "Map" || len(e.Entries) != 1 || !e.Has(libCipher, reasonCipherBadDecrypt) {
+		t.Errorf("rc AWSLC_FAIL = %v, want an *Error for Map with the CIPHER BAD_DECRYPT entry", err)
+	}
+	if errors.Is(err, ErrVerification) {
+		t.Errorf("rc AWSLC_FAIL = %v, is ErrVerification", err)
+	}
+	if err := testShimErrors("After", nil); err != nil {
+		t.Errorf("the call after the mappings returned %v, want nil", err)
+	}
+}
+
+// TestErrorSystemReasonText drains several system-library entries in one call. AWS-LC gives a system entry
+// the text strerror(reason), which glibc writes into one buffer per thread for an errno it has no message
+// for ("Unknown error N"): every later strerror call overwrites it. Each entry must keep its own text.
+func TestErrorSystemReasonText(t *testing.T) {
+	// 41 and 58 have no glibc message on Linux (gaps in the errno table); 2 is ENOENT.
+	reasons := []int{41, 58, reasonENOENT, 41}
+	in := make([]ErrEntry, len(reasons))
+	for i, r := range reasons {
+		in[i] = ErrEntry{Lib: libSys, Reason: r}
+	}
+	var e *Error
+	if err := testShimErrors("Sys", in); !errors.As(err, &e) || len(e.Entries) != len(in) {
+		t.Fatalf("testShimErrors = %v, want an *Error with %d entries", err, len(in))
+	}
+	for i, r := range reasons {
+		want := testStrerror(r)
+		if got := e.Entries[i].ReasonText; got != want {
+			t.Errorf("entry %d (system, reason %d): ReasonText %q, want %q", i, r, got, want)
+		}
+	}
+	t.Logf("decoded: %s", e)
 }
 
 // TestErrorAttributionUnderMigration runs many goroutines that fail and succeed through the shim while the

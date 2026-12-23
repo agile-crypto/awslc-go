@@ -4,6 +4,8 @@
 
 #include "shim.h"
 
+#include <stdio.h>
+
 void awslc_drain(awslc_res *res) {
   uint32_t packed;
   res->nerr = 0;
@@ -17,6 +19,8 @@ void awslc_drain(awslc_res *res) {
     res->lib[i] = ERR_GET_LIB(packed);
     res->reason[i] = ERR_GET_REASON(packed);
     res->libstr[i] = ERR_lib_error_string(packed);
-    res->reasonstr[i] = ERR_reason_error_string(packed);
+    // Copied at once: a system entry's text is strerror's, which the next strerror call may overwrite.
+    const char *r = ERR_reason_error_string(packed);
+    snprintf(res->reasonstr[i], AWSLC_REASON_LEN, "%s", r != NULL ? r : "");
   }
 }

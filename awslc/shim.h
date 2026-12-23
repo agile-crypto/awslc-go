@@ -29,6 +29,10 @@
 // AWSLC_MAX_ERR is how many queue entries one result carries; more set `truncated`.
 #define AWSLC_MAX_ERR 8
 
+// AWSLC_REASON_LEN bounds one entry's reason text, its NUL included. The longest text AWS-LC v5.18.0 has
+// is 46 bytes (crypto/err/*.errordata) and glibc's longest strerror text 49; a longer one is cut.
+#define AWSLC_REASON_LEN 96
+
 // rc values.
 #define AWSLC_OK 1
 #define AWSLC_FAIL 0
@@ -40,8 +44,11 @@ typedef struct {
   uint32_t nerr;       // decoded entries in lib[], reason[], libstr[], reasonstr[] (<= AWSLC_MAX_ERR)
   int lib[AWSLC_MAX_ERR];           // ERR_GET_LIB of each entry, oldest first
   int reason[AWSLC_MAX_ERR];        // ERR_GET_REASON of each entry
-  const char *libstr[AWSLC_MAX_ERR];     // ERR_lib_error_string: static strings
-  const char *reasonstr[AWSLC_MAX_ERR];  // ERR_reason_error_string: static strings
+  const char *libstr[AWSLC_MAX_ERR];     // ERR_lib_error_string: static strings (kLibraryNames, a literal)
+  // ERR_reason_error_string, copied: for a system entry it is strerror's text, which may sit in a buffer
+  // the next strerror call on this thread overwrites (crypto/err/err.c:417-421), so it is copied here, in
+  // the drain, before any other call. "" when AWS-LC has no text.
+  char reasonstr[AWSLC_MAX_ERR][AWSLC_REASON_LEN];
   int truncated;       // 1 when the queue held more than AWSLC_MAX_ERR entries
   size_t outlen;       // bytes written to the caller's output buffer
 } awslc_res;
