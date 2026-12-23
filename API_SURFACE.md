@@ -65,5 +65,8 @@ So the provider is no route to AWS-LC from ossl-go; the binding links AWS-LC dir
 - `DEFINE_DATA` (`crypto/fipsmodule/delocate.h:26-28, 40-51`) also emits file-scope `static` helpers such
   as `EVP_MD_pctx_ops_once`, and a few other `static` functions keep `EVP_`/`RSA_` names
   (`RSA_generate_key_ex_maybe_fips`). They are local symbols (`t`, `d`, `b` in `nm`), which the prefix
-  list does not rename and which no other object can bind to; `TestSymbolsArePrefixed` logs them and fails
-  only on global or undefined unprefixed names.
+  list does not rename (`util/read_symbols.go:175` keeps only symbols whose binding is not `STB_LOCAL`).
+  No other object can bind to a local symbol, but the contract asks for no unprefixed `EVP_`/`RSA_`/`ERR_`
+  symbol at all, so `scripts/build-awslc.sh` renames them in the installed archive with
+  `objcopy --redefine-syms` and fails if any is left; `TestSymbolsArePrefixed` fails on every unprefixed
+  name, local ones included.
