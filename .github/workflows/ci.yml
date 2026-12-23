@@ -1,0 +1,71 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  # OpenSSL 3.5 for the co-link test (internal/colink links ossl-go next to AWS-LC). The runner images ship
+  # an older OpenSSL, so it is built once and cached, as ossl-go's CI does.
+  OPENSSL_VERSION: 3.5.2
+  OPENSSL_PREFIX: /opt/openssl3.5.2
+
+jobs:
+  gate:
+    name: gate (default flavour, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux/amd64
+            runner: ubuntu-latest
+          - arch: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install the build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build perl pkg-config
+
+      - name: Cache OpenSSL
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.OPENSSL_PREFIX }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build OpenSSL
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          set -eux
+          curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          tar xf "openssl-${OPENSSL_VERSION}.tar.gz"
+          cd "openssl-${OPENSSL_VERSION}"
+          # The rpath makes the openssl tools and libssl find this libcrypto, not the system one.
+          ./Configure --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl" --libdir=lib \
+            "-Wl,-rpath,${OPENSSL_PREFIX}/lib"
+          make -j"$(nproc)"
+          sudo make install_sw
+
+      - name: Cache AWS-LC
+        id: cache-awslc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go
+          key: awslc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Build AWS-LC
+        if: steps.cache-awslc.outputs.cache-hit != 'true'
+        run: scripts/build-awslc.sh
+
+      - name: Run the gate
+        env:
+          PKG_CONFIG_PATH: ${{ env.OPENSSL_PREFIX }}/lib/pkgconfig
+          # The co-link test binary must load this OpenSSL at run time, not the system libcrypto.so.3.
+          CGO_LDFLAGS: -Wl,-rpath,${{ env.OPENSSL_PREFIX }}/lib
+        run: scripts/ci.sh
