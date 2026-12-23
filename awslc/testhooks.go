@@ -109,6 +109,14 @@ static int awslc_test_plain_mem(void) {
   return CRYPTO_set_mem_functions(awslc_test_malloc, awslc_test_realloc, awslc_test_free);
 }
 
+// awslc_test_signal_self sends SIGURG (the Go runtime's preemption signal, which it takes and ignores when
+// it did not ask for it) to the calling thread. The kernel saves the thread's registers in a signal frame on
+// its signal stack, a Go heap mapping the residue scanner reads: whatever a C call left in a register lands
+// in scanned memory, as it does when the runtime preempts the thread by chance.
+#include <pthread.h>
+#include <signal.h>
+static void awslc_test_signal_self(void) { pthread_kill(pthread_self(), SIGURG); }
+
 // ---- SecureBuffer ----
 
 #if defined(__linux__)
@@ -293,6 +301,10 @@ func testPlantPlainFree(secret []byte) {
 // free, for the rest of the process. Only for residue tests, in their child process; false when AWS-LC
 // refused (the functions were already set).
 func testPlainOpenSSLMem() bool { return C.awslc_test_plain_mem() == 1 }
+
+// testSignalSelf sends SIGURG to the calling thread, so that its registers are saved on its signal stack.
+// The caller locks the goroutine to its thread to make that the thread of its previous cgo call.
+func testSignalSelf() { C.awslc_test_signal_self() }
 
 // testSecureLive returns the balance counter: SecureBuffers made and not released.
 func testSecureLive() int64 { return secureLive.Load() }

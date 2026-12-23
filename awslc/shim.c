@@ -53,8 +53,15 @@ uint8_t *awslc_arena_copy(const uint8_t *p, size_t n) {
   if (q == NULL) {
     return NULL;
   }
-  if (n > 0) {
-    memcpy(q, p, n);
+  // A byte loop through volatile pointers, not memcpy: glibc's vector memcpy leaves the last bytes it
+  // copied in a vector register (ymm16/ymm17 on AVX-512 CPUs, which vzeroupper does not clear), and the
+  // kernel writes every register into the signal frame of the next signal that thread takes, on its signal
+  // stack: a copy of a secret that no wipe of the buffer reaches (awslc-go#14 review F32). A byte at a time
+  // through a general register leaves at most one byte of it.
+  const volatile uint8_t *s = p;
+  volatile uint8_t *d = q;
+  for (size_t i = 0; i < n; i++) {
+    d[i] = s[i];
   }
   q[n] = 0;
   return q;

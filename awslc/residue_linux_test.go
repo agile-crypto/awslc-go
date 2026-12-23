@@ -45,13 +45,22 @@ func TestResidueScannerFindsPlantedCopy(t *testing.T) {
 	// plain malloc and free (testPlainOpenSSLMem): then only the arena's own wipe stands between the secret
 	// and the freed heap. ArenaBytes is the control on that same path: the BYTES kind is not wiped, and the
 	// scanner must find it.
+	//
+	// Right after the copy the thread signals itself (testSignalSelf, on the same OS thread): the kernel
+	// saves every register in a signal frame on the thread's signal stack, which is Go heap the scanner
+	// reads. A copy that leaves the secret in vector registers (glibc's memcpy: ymm16/ymm17 on AVX-512, q2/q3
+	// on arm64) shows up there on every run, not only when the runtime happens to preempt the thread
+	// (awslc-go#14 review F32).
 	arenaCase := func(t *testing.T, kind int) []residue.Hit {
 		if !testPlainOpenSSLMem() {
 			t.Fatal("CRYPTO_set_mem_functions refused the plain allocator")
 		}
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		p, secret := newProbe(t)
 		a := newArena()
 		a.copy(secret, kind)
+		testSignalSelf()
 		a.free()
 		Zero(secret)
 		runtime.GC()

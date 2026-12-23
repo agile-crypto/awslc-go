@@ -83,7 +83,7 @@ enum {
 };
 
 // awslc_arena_copy returns an OPENSSL_malloc'd copy of n bytes at p (n may be 0) followed by a NUL byte;
-// NULL when out of memory.
+// NULL when out of memory. It copies a byte at a time, never through vector registers (shim.c says why).
 uint8_t *awslc_arena_copy(const uint8_t *p, size_t n);
 
 // awslc_arena_bn returns BN_bin2bn of the n big-endian bytes at p; NULL on failure.
