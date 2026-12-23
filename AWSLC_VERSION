@@ -1,0 +1,8 @@
+# The AWS-LC release this module builds and links (scripts/build-awslc.sh reads it).
+# key=value lines; '#' starts a comment. Changing any value is a rebuild of the archive.
+AWSLC_TAG=v5.18.0
+AWSLC_COMMIT=aab3ef02096e74352532e22ed1664588d65aad90
+# sha256 of https://github.com/aws/aws-lc/archive/refs/tags/v5.18.0.tar.gz
+AWSLC_SHA256=f42816a0882ad20bf6d510d5fbafc5976840aa1e6127736d2907ee41b0d06f13
+# BORINGSSL_PREFIX of the non-FIPS archive: every AWS-LC symbol is renamed awslc_5_18_0_<name>.
+AWSLC_PREFIX_SYMBOL=awslc_5_18_0
