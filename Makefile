@@ -71,9 +71,8 @@ fmt-check: ## Fail if any Go source is not gofmt'd
 ci: fmt-check vet build test-race cgocheck2 nocgo api-parity done-when ## CI gate
 
 # The tests the Done-when lines name: E1-1's, then E1-2's by step. done-when runs them by name, verbose, and
-# fails unless each one
-# reports "--- PASS", so the CI log of every architecture shows each of them ran and passed (a renamed or
-# skipped test fails the gate instead of silently dropping out).
+# fails unless each one reports "--- PASS", so the CI log of every architecture shows each of them ran and
+# passed (a renamed or skipped test fails the gate instead of silently dropping out).
 DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesDecoded \
 	TestArenaSecretWiped TestResidueScannerFindsPlantedCopy \
 	TestSecureBufferBalance TestSecureBufferGuardPagesFault TestSecureBufferLockedAndNoDump \
