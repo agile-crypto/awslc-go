@@ -3,6 +3,9 @@
 package awslc
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -130,5 +133,37 @@ func TestNamesResolve(t *testing.T) {
 	}
 	if s := DigestName(0).String(); s != "DigestName(0)" {
 		t.Errorf("DigestName(0).String() = %q", s)
+	}
+
+	// String of the first value past each enum, and of 0 and -1, is Type(value), never a name or a panic.
+	for _, c := range []struct {
+		typ  string
+		n    int
+		name func(int) string
+	}{
+		{"DigestName", len(wantDigest), func(v int) string { return DigestName(v).String() }},
+		{"CipherName", len(wantCipher), func(v int) string { return CipherName(v).String() }},
+		{"MACName", len(wantMAC), func(v int) string { return MACName(v).String() }},
+		{"KeyAlgorithm", len(wantKey), func(v int) string { return KeyAlgorithm(v).String() }},
+		{"Curve", len(wantCurve), func(v int) string { return Curve(v).String() }},
+	} {
+		for _, v := range []int{c.n + 1, 0, -1} {
+			want := c.typ + "(" + strconv.Itoa(v) + ")"
+			var got string
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						got = fmt.Sprint("panic: ", r)
+					}
+				}()
+				got = c.name(v)
+			}()
+			if got != want {
+				t.Errorf("%s(%d).String() = %q, want %q", c.typ, v, got, want)
+			}
+		}
+		if got := c.name(c.n); strings.Contains(got, "(") {
+			t.Errorf("%s(%d).String() = %q: the last constant has no name", c.typ, c.n, got)
+		}
 	}
 }

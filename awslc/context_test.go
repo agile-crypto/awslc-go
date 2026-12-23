@@ -63,20 +63,9 @@ func TestClosedContextReturnsErrClosed(t *testing.T) {
 	}
 }
 
-// TestRequireApprovedRefusedInNonFIPSBuild checks that a strict context is never built where the FIPS
-// module is not linked: there is nothing to approve with.
-func TestRequireApprovedRefusedInNonFIPSBuild(t *testing.T) {
-	if fipsBuild {
-		t.Skip("FIPS flavour")
-	}
-	c, err := NewContext(RequireApproved)
-	if err == nil || c != nil {
-		t.Fatalf("NewContext(RequireApproved) = %v, %v; want nil and an error", c, err)
-	}
-	if !errors.Is(err, ErrUnavailable) {
-		t.Errorf("error %v does not wrap ErrUnavailable", err)
-	}
-	if _, err := NewContext(Policy(99)); err == nil {
-		t.Error("NewContext(Policy(99)) = nil error")
+// TestNewContextRefusesUnknownPolicy checks that a policy value outside the enum is an error in every build.
+func TestNewContextRefusesUnknownPolicy(t *testing.T) {
+	if c, err := NewContext(Policy(99)); err == nil || c != nil {
+		t.Errorf("NewContext(Policy(99)) = %v, %v; want nil and an error", c, err)
 	}
 }

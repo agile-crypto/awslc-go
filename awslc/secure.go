@@ -50,8 +50,8 @@ type secureState struct {
 // madvise returns an error that wraps the errno (for example syscall.ENOMEM when RLIMIT_MEMLOCK is too
 // low) and no buffer.
 func NewSecureBuffer(n int) (*SecureBuffer, error) {
-	if n <= 0 || n > maxSecureLen {
-		return nil, fmt.Errorf("awslc: NewSecureBuffer: size %d outside 1..%d", n, maxSecureLen)
+	if err := checkSecureLen(n); err != nil {
+		return nil, err
 	}
 	var data *C.uint8_t
 	var errnum C.int
@@ -70,6 +70,15 @@ func NewSecureBuffer(n int) (*SecureBuffer, error) {
 		secureCleanups.Add(1)
 	}, secureState{data, n})
 	return b, nil
+}
+
+// checkSecureLen refuses a size outside 1..maxSecureLen. It is its own function so that both bounds are
+// tested without locking 64 MiB, which RLIMIT_MEMLOCK rarely allows.
+func checkSecureLen(n int) error {
+	if n <= 0 || n > maxSecureLen {
+		return fmt.Errorf("awslc: NewSecureBuffer: size %d outside 1..%d", n, maxSecureLen)
+	}
+	return nil
 }
 
 // Bytes returns the buffer's memory, or nil after Close. It is a view, not a copy.

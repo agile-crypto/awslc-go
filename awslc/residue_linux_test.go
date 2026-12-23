@@ -40,17 +40,40 @@ func TestResidueScannerFindsPlantedCopy(t *testing.T) {
 		t.Logf("copies left by plain free(): %d: %v", len(hits), hits)
 	})
 
+	// AWS-LC's OPENSSL_free wipes every allocation itself, so with its default allocator a missing arena
+	// wipe leaves nothing to find. Both arena cases therefore run with OPENSSL_malloc and OPENSSL_free made
+	// plain malloc and free (testPlainOpenSSLMem): then only the arena's own wipe stands between the secret
+	// and the freed heap. ArenaBytes is the control on that same path: the BYTES kind is not wiped, and the
+	// scanner must find it.
+	arenaCase := func(t *testing.T, kind int) []residue.Hit {
+		if !testPlainOpenSSLMem() {
+			t.Fatal("CRYPTO_set_mem_functions refused the plain allocator")
+		}
+		p, secret := newProbe(t)
+		a := newArena()
+		a.copy(secret, kind)
+		a.free()
+		Zero(secret)
+		runtime.GC()
+		return p.Count(t)
+	}
+
+	t.Run("ArenaBytes", func(t *testing.T) {
+		if !residue.RunInChild(t) {
+			return
+		}
+		hits := arenaCase(t, arenaBytes)
+		if len(hits) == 0 {
+			t.Fatal("the scanner found no copy after the arena freed an unwiped BYTES copy: the SECRET case below proves nothing")
+		}
+		t.Logf("copies left after the arena's BYTES kind (not wiped, control): %d: %v", len(hits), hits)
+	})
+
 	t.Run("ArenaSecret", func(t *testing.T) {
 		if !residue.RunInChild(t) {
 			return
 		}
-		p, secret := newProbe(t)
-		a := newArena()
-		a.secret(secret)
-		a.free()
-		Zero(secret)
-		runtime.GC()
-		if hits := p.Count(t); len(hits) != 0 {
+		if hits := arenaCase(t, arenaSecret); len(hits) != 0 {
 			t.Fatalf("copies left after the arena's SECRET kind freed the buffer: %d: %v", len(hits), hits)
 		}
 		t.Log("copies left after the arena's SECRET kind: 0")

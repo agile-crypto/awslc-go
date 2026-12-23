@@ -133,10 +133,16 @@ func (a *arena) disown(p unsafe.Pointer) {
 // copyOut returns a Go copy of n bytes at p, which the arena keeps owning until free.
 func (a *arena) copyOut(p unsafe.Pointer, n int) []byte {
 	a.live()
+	return C.GoBytes(p, C.int(copyOutLen(n)))
+}
+
+// copyOutLen is n when C.GoBytes can take it (0 <= n <= math.MaxInt32, a C int) and panics otherwise. It
+// is its own function so that both bounds are tested without a 2 GiB copy.
+func copyOutLen(n int) int {
 	if n < 0 || n > math.MaxInt32 {
 		panic("awslc: arena copyOut length out of range")
 	}
-	return C.GoBytes(p, C.int(n))
+	return n
 }
 
 // free releases everything the arena owns, last first, in one cgo call. A second free, and any other method

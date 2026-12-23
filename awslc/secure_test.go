@@ -35,6 +35,14 @@ func TestSecureBufferBalance(t *testing.T) {
 	if n := testSecureLive(); n != 2 {
 		t.Fatalf("live = %d with two open buffers, want 2", n)
 	}
+	if a.Len() != 32 || len(a.Bytes()) != 32 || b.Len() != os.Getpagesize()*3 || len(b.Bytes()) != os.Getpagesize()*3 {
+		t.Fatalf("open buffers: Len %d and %d, len(Bytes) %d and %d; want 32 and %d", a.Len(), b.Len(),
+			len(a.Bytes()), len(b.Bytes()), os.Getpagesize()*3)
+	}
+	var nilBuf *SecureBuffer
+	if nilBuf.Len() != 0 || nilBuf.Bytes() != nil || nilBuf.Close() != nil {
+		t.Fatal("nil *SecureBuffer: want Len 0, Bytes nil, Close nil")
+	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +74,13 @@ func TestSecureBufferBalance(t *testing.T) {
 	}
 	if n := testSecureLive(); n != 0 {
 		t.Fatalf("live = %d after refused sizes, want 0", n)
+	}
+	// The size bounds themselves: 1 and 64 MiB are allowed, 0 and 64 MiB + 1 refused. Checked on the bound,
+	// not with NewSecureBuffer, because locking 64 MiB needs an RLIMIT_MEMLOCK few hosts give.
+	for n, ok := range map[int]bool{-1: false, 0: false, 1: true, 64 << 20: true, 64<<20 + 1: false} {
+		if err := checkSecureLen(n); (err == nil) != ok {
+			t.Errorf("checkSecureLen(%d) = %v, want allowed %v", n, err, ok)
+		}
 	}
 }
 

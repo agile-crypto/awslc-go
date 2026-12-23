@@ -98,6 +98,17 @@ static void awslc_test_plant_plain_free(const uint8_t *src, size_t n) {
   free(p);
 }
 
+// AWS-LC's own OPENSSL_free wipes every allocation (crypto/mem.c, OPENSSL_free), which hides whether the
+// arena wiped first. awslc_test_plain_mem replaces OPENSSL_malloc, realloc and free with plain libc calls
+// that do not wipe (CRYPTO_set_mem_functions), so that a residue test measures the arena's own wipe. It
+// can be set once per process, before anything allocated with the default is freed: residue children only.
+static void *awslc_test_malloc(size_t n, const char *f, int l) { (void)f, (void)l; return malloc(n); }
+static void *awslc_test_realloc(void *p, size_t n, const char *f, int l) { (void)f, (void)l; return realloc(p, n); }
+static void awslc_test_free(void *p, const char *f, int l) { (void)f, (void)l; free(p); }
+static int awslc_test_plain_mem(void) {
+  return CRYPTO_set_mem_functions(awslc_test_malloc, awslc_test_realloc, awslc_test_free);
+}
+
 // ---- SecureBuffer ----
 
 #if defined(__linux__)
@@ -277,6 +288,11 @@ func testFreeOSSL(p unsafe.Pointer) { C.awslc_test_free_ossl(p) }
 func testPlantPlainFree(secret []byte) {
 	C.awslc_test_plant_plain_free((*C.uint8_t)(unsafe.Pointer(&secret[0])), C.size_t(len(secret)))
 }
+
+// testPlainOpenSSLMem makes OPENSSL_malloc and OPENSSL_free plain malloc and free, without AWS-LC's wipe on
+// free, for the rest of the process. Only for residue tests, in their child process; false when AWS-LC
+// refused (the functions were already set).
+func testPlainOpenSSLMem() bool { return C.awslc_test_plain_mem() == 1 }
 
 // testSecureLive returns the balance counter: SecureBuffers made and not released.
 func testSecureLive() int64 { return secureLive.Load() }

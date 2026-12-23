@@ -5,6 +5,7 @@ package awslc
 import (
 	"bytes"
 	"runtime"
+	"strconv"
 	"testing"
 	"unsafe"
 )
@@ -77,6 +78,36 @@ func TestArenaDisown(t *testing.T) {
 	b := newArena()
 	defer b.free()
 	mustPanic(t, "disown of an unknown pointer", func() { b.disown(unsafe.Pointer(kept)) })
+
+	// The search covers every record, not only the last: with three records, disown the first and then the
+	// middle one; free releases only the last. A single-record arena gives up its only (first) record.
+	c := newArena()
+	var bufs [3]unsafe.Pointer
+	for i := range bufs {
+		bufs[i] = testNewOSSLBuf(8, byte(0x20+i))
+		c.own(bufs[i], arenaOSSLBuf, 8)
+	}
+	c.disown(bufs[0])
+	c.disown(bufs[1])
+	testArenaLogStart()
+	c.free()
+	log = testArenaLogStop()
+	if len(log) != 1 || log[0].ptr != bufs[2] {
+		t.Errorf("after disowning records 0 and 1 of 3, free released %+v, want only %p", log, bufs[2])
+	}
+	testFreeOSSL(bufs[0])
+	testFreeOSSL(bufs[1])
+
+	d := newArena()
+	only := testNewOSSLBuf(8, 0x30)
+	d.own(only, arenaOSSLBuf, 8)
+	d.disown(only)
+	testArenaLogStart()
+	d.free()
+	if log := testArenaLogStop(); len(log) != 0 {
+		t.Errorf("after disowning the only record, free released %+v, want nothing", log)
+	}
+	testFreeOSSL(only)
 }
 
 // TestArenaSecretWiped checks that the SECRET and OSSLBUF kinds hold no non-zero byte at the moment they are
@@ -154,6 +185,28 @@ func TestArenaCopyOut(t *testing.T) {
 	}
 	if !bytes.Equal(got, bytes.Repeat([]byte{0x7E}, 8)) {
 		t.Fatal("the Go copy changed when the arena freed the C buffer")
+	}
+
+	// Length bounds: 0 is a valid empty copy; a negative length and one past a C int panic; the largest C
+	// int passes the bound (copyOutLen, so no 2 GiB copy is made).
+	e := newArena()
+	defer e.free()
+	small := testNewOSSLBuf(1, 0x01)
+	e.own(small, arenaOSSLBuf, 1)
+	if got := e.copyOut(small, 0); len(got) != 0 {
+		t.Errorf("copyOut(p, 0) = %x, want an empty copy", got)
+	}
+	mustPanic(t, "copyOut(p, -1)", func() { e.copyOut(small, -1) })
+	if got := copyOutLen(0); got != 0 {
+		t.Errorf("copyOutLen(0) = %d", got)
+	}
+	if got := copyOutLen(2147483647); got != 2147483647 {
+		t.Errorf("copyOutLen(MaxInt32) = %d, want 2147483647", got)
+	}
+	mustPanic(t, "copyOutLen(-1)", func() { copyOutLen(-1) })
+	if strconv.IntSize == 64 {
+		past := int64(2147483647) + 1 // a variable: on a 32-bit int the constant would not compile
+		mustPanic(t, "copyOutLen(MaxInt32+1)", func() { copyOutLen(int(past)) })
 	}
 }
 
