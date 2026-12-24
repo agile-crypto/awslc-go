@@ -4,6 +4,7 @@ package awslc
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"runtime"
 	"testing"
 
@@ -203,4 +204,67 @@ func TestResidueOpenSSLFreeWipes(t *testing.T) {
 			t.Fatal("the scanner found no copy after a plain free(): the OPENSSL_free case proves nothing")
 		}
 	})
+}
+
+// TestResiduePEMRejected checks that a PEM parser that refuses its input leaves no copy of the key it
+// decoded, or would have decoded: a private-key block under the wrong label, a private-key block after the
+// block parsed, and a private-key block whose base64 is valid up to a bad character before its END line
+// (encoding/pem decodes such a block into a buffer of its own and drops it). The caller then wipes its text,
+// and the scanner must find no copy of the Ed25519 PKCS#8 seed. The control parses the same block under
+// its own label.
+func TestResiduePEMRejected(t *testing.T) {
+	block := func(label string, b64 []byte) []byte {
+		out := []byte("-----BEGIN " + label + "-----\n")
+		out = append(out, b64...)
+		return append(out, "\n-----END "+label+"-----\n"...)
+	}
+	cases := []struct {
+		name string
+		text func(b64 []byte) []byte
+		ok   bool
+	}{
+		{"WrongLabel", func(b []byte) []byte { return block(pemSEC1, b) }, false},
+		{"SecondBlock", func(b []byte) []byte {
+			first := block(pemSPKI, []byte("MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE="))
+			return append(first, block(pemPKCS8, b)...)
+		}, false},
+		{"BadBase64", func(b []byte) []byte { return block(pemPKCS8, append(b, '!')) }, false},
+		{"AcceptedControl", func(b []byte) []byte { return block(pemPKCS8, b) }, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if !residue.RunInChild(t) {
+				return
+			}
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			m := maskedRandom(t, 48)
+			for i, b := range ed25519PKCS8Prefix {
+				m[i] = b ^ 0xA5
+			}
+			p := residue.New(t, m)
+			der := make([]byte, 48)
+			p.Plain(der)
+			b64 := make([]byte, base64.StdEncoding.EncodedLen(len(der)))
+			base64.StdEncoding.Encode(b64, der)
+			Zero(der)
+			text := c.text(b64)
+			Zero(b64)
+			parse := Default.ParsePKCS8PrivateKeyPEM
+			if c.name == "SecondBlock" {
+				parse = Default.ParseSPKIPublicKeyPEM
+			}
+			k, err := parse(text)
+			testSignalSelf()
+			if (err == nil) != c.ok {
+				t.Fatalf("parse = %v, want ok %v", err, c.ok)
+			}
+			if k != nil {
+				k.Close()
+			}
+			Zero(text)
+			runtime.GC()
+			reportResidue(t, "private key PEM refused or parsed by "+c.name, p.Count(t))
+		})
+	}
 }

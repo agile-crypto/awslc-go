@@ -19,7 +19,13 @@ const (
 	minRSABits     = 2048
 	maxRSABits     = 16384
 	defaultRSABits = 2048
+	// rsaBitsStep: GenerateKey takes RSA sizes in steps of 128 bits, the sizes AWS-LC generates exactly. It
+	// rounds any other size down (rsa.h: "requesting 3071 bits will provide a key that is 2944 bits").
+	rsaBitsStep = 128
 )
+
+// ed25519Bits is what Bits reports for an Ed25519 key, as ossl-go and OpenSSL 3.5 do (AWS-LC says 253).
+const ed25519Bits = 256
 
 // KeyOption configures GenerateKey.
 type KeyOption func(*keyOptions)
@@ -31,7 +37,8 @@ type keyOptions struct {
 	curveSet   bool
 }
 
-// WithRSABits sets the RSA modulus size, 2048 to 16384 bits. The default is 2048. RSA keys only.
+// WithRSABits sets the RSA modulus size: 2048 to 16384 bits, a multiple of 128. The default is 2048. RSA keys
+// only.
 func WithRSABits(bits int) KeyOption {
 	return func(o *keyOptions) { o.rsaBits, o.rsaBitsSet = bits, true }
 }
@@ -62,6 +69,9 @@ func checkKeyOptions(alg KeyAlgorithm, opts []KeyOption) (rsaBits int, curve Cur
 		}
 		if rsaBits < minRSABits || rsaBits > maxRSABits {
 			return 0, 0, fmt.Errorf("awslc: GenerateKey(RSA): %d bits outside %d..%d", rsaBits, minRSABits, maxRSABits)
+		}
+		if rsaBits%rsaBitsStep != 0 {
+			return 0, 0, fmt.Errorf("awslc: GenerateKey(RSA): %d bits is not a multiple of %d", rsaBits, rsaBitsStep)
 		}
 		return rsaBits, 0, nil
 	case EC:
@@ -115,6 +125,9 @@ func newKey(pkey *C.EVP_PKEY, info *C.awslc_key_info, p Policy) *Key {
 		size:   int(info.size),
 		priv:   info.priv != 0,
 	}
+	if k.alg == Ed25519 {
+		k.bits = ed25519Bits
+	}
 	k.cleanup = runtime.AddCleanup(k, func(p *C.EVP_PKEY) { C.awslc_key_free(p) }, pkey)
 	return k
 }
@@ -166,8 +179,9 @@ func (k *Key) Type() (KeyAlgorithm, error) {
 	return a, err
 }
 
-// Bits is the key size in bits as AWS-LC reports it: the modulus for RSA, the curve's order for EC, 253 for
-// Ed25519 and eight times the public key's length for ML-DSA. It does not compare across key types.
+// Bits is the key size in bits: the modulus for RSA, the curve's order for EC, 256 for Ed25519 and eight
+// times the public key's length for ML-DSA, as ossl-go and OpenSSL 3.5 report them (AWS-LC's EVP_PKEY_bits
+// says 253 for Ed25519). It does not compare across key types.
 func (k *Key) Bits() (int, error) {
 	var b int
 	err := k.use(func(*C.EVP_PKEY) error { b = k.bits; return nil })
