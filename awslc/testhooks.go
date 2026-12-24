@@ -178,6 +178,45 @@ static void awslc_test_vregs_no_clear(const uint8_t *p, uint8_t *dump) {
   test_store_vregs(dump);
 }
 
+// ---- Lazy binding ----
+//
+// glibc binds a PLT entry the first time it is called, unless the binary was linked with -z now. Its
+// resolver (_dl_runtime_resolve_xsave/xsavec on x86-64, _dl_runtime_resolve on arm64) saves the vector
+// registers on the calling thread's stack and returns without wiping them: all of them on x86-64, q0-q7 on
+// arm64. AWS-LC's code calls libc (memcpy, memset, calloc...) with key material still in vector registers,
+// so a first call left a copy of it in dead stack, out of reach of AWSLC_END's register clear.
+// awslc_test_first_plt_stack loads 64 bytes from p into the registers that resolver saves, makes the first
+// call of a libc function nothing else in the binary calls (getsid), and then scans the dead stack below
+// its own frame for bytes 16-63 of p, in the same C call. It returns the number of copies found. Linked
+// with -z now (link.go), no PLT entry is bound lazily and it finds none. Run it once per process.
+#include <unistd.h>
+#if defined(__x86_64__)
+#define test_load_saved_vregs test_load_vregs
+#elif defined(__aarch64__)
+__attribute__((noinline)) static void test_load_saved_vregs(const uint8_t *p) {
+  __asm__ volatile("ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%0]" ::"r"(p) : "v0", "v1", "v2", "v3", "memory");
+}
+#else
+static void test_load_saved_vregs(const uint8_t *p) { (void)p; }
+#endif
+__attribute__((noinline)) static int test_scan_dead_stack(const uint8_t *needle, size_t n) {
+  volatile uint8_t marker = 0;
+  const uint8_t *sp = (const uint8_t *)&marker;
+  int hits = 0;
+  for (const uint8_t *q = sp - 32768; q + n <= sp - 64; q++) {
+    if (q[0] == needle[0] && memcmp(q, needle, n) == 0) hits++;
+  }
+  return hits;
+}
+__attribute__((noinline)) static void test_first_plt(const uint8_t *p) {
+  test_load_saved_vregs(p);
+  (void)getsid(0);
+}
+static int awslc_test_first_plt_stack(const uint8_t *p) {
+  test_first_plt(p);
+  return test_scan_dead_stack(p + 16, 48);
+}
+
 // ---- SecureBuffer ----
 
 #if defined(__linux__)
@@ -380,6 +419,15 @@ func testVectorRegsAfterShim(secret []byte) (dump []byte, ok bool, free func()) 
 func testVectorRegsNoClear(secret []byte) (dump []byte, free func()) {
 	dump, _, free = testVectorRegsDump(secret, false)
 	return dump, free
+}
+
+// testFirstPLTStackCopies runs awslc_test_first_plt_stack on a 64-byte secret: the copies of it a first,
+// lazily bound libc call left in dead stack. Meaningful once per process.
+func testFirstPLTStackCopies(secret []byte) int {
+	if len(secret) != 64 {
+		panic("testFirstPLTStackCopies: want exactly 64 bytes")
+	}
+	return int(C.awslc_test_first_plt_stack((*C.uint8_t)(unsafe.Pointer(&secret[0]))))
 }
 
 func testVectorRegsDump(secret []byte, shim bool) ([]byte, bool, func()) {

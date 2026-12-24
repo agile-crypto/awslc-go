@@ -5,6 +5,10 @@ package awslc
 import (
 	"bytes"
 	"crypto/rand"
+	"debug/elf"
+	"os"
+	"os/exec"
+	"runtime"
 	"testing"
 )
 
@@ -43,4 +47,61 @@ func TestShimClearsVectorRegisters(t *testing.T) {
 		}
 	}
 	Zero(secret)
+}
+
+// TestNoLazyBinding pins the -z now link flag (link.go). glibc binds a libc function the first time it is
+// called, and its resolver leaves a copy of the caller's vector registers in dead stack; AWS-LC calls
+// memcpy, memset and calloc with key material in those registers. That copy is what CI's residue tests
+// found as "copies left ... in [stack]" for the PBKDF2 and scrypt passwords: the first KDF call of the
+// process was also its first call of memcpy or memset. With -z now every libc call is bound at start-up,
+// so no first call goes through the resolver. The test checks the binary's dynamic flags and, in a child
+// process (one first call per process), that a first libc call with a secret in the registers the resolver
+// saves leaves no copy of it in dead stack.
+func TestNoLazyBinding(t *testing.T) {
+	if os.Getenv("AWSLC_TEST_FIRST_PLT") == "1" {
+		secret := make([]byte, 64)
+		if _, err := rand.Read(secret); err != nil {
+			t.Fatal(err)
+		}
+		runtime.LockOSThread()
+		n := testFirstPLTStackCopies(secret)
+		Zero(secret)
+		if n != 0 {
+			t.Fatalf("a first libc call left %d copies of the vector registers in dead stack: lazy binding", n)
+		}
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.Open(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	flags, err := f.DynValue(elf.DT_FLAGS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags1, err := f.DynValue(elf.DT_FLAGS_1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := false
+	for _, v := range flags {
+		now = now || elf.DynFlag(v)&elf.DF_BIND_NOW != 0
+	}
+	for _, v := range flags1 {
+		now = now || elf.DynFlag1(v)&elf.DF_1_NOW != 0
+	}
+	if !now {
+		t.Errorf("%s has neither DF_BIND_NOW nor DF_1_NOW: libc calls are bound lazily (want -Wl,-z,now)", exe)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestNoLazyBinding$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), "AWSLC_TEST_FIRST_PLT=1", "LD_BIND_NOW=")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Errorf("child: %v\n%s", err, out)
+	}
 }

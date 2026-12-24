@@ -195,8 +195,10 @@ func (c *Context) Scrypt(password, salt []byte, N, r, p, n int) ([]byte, error) 
 	return out, err
 }
 
-// checkScrypt checks scrypt's parameters, overflow-safe, in Go: RFC 7914 §2's, the memory bound and the work
-// bound.
+// checkScrypt checks scrypt's parameters in Go: RFC 7914 §2's, the memory bound and the work bound. Every
+// product here is formed only once the bounds before it hold, so none overflows even for a 32-bit int: r is
+// bounded by the memory before 16·r and 128·r are formed, and the work bound divides instead of
+// multiplying.
 func checkScrypt(N, r, p int) error {
 	if N < 2 || N&(N-1) != 0 {
 		return fmt.Errorf("awslc: scrypt N %d is not a power of two >= 2", N)
@@ -204,16 +206,21 @@ func checkScrypt(N, r, p int) error {
 	if r < 1 || p < 1 || r > (1<<30-1)/p {
 		return fmt.Errorf("awslc: scrypt r %d, p %d: want r, p >= 1 and r·p < 2^30", r, p)
 	}
+	// 128·r·(N+p+1) <= maxScryptMemory needs 128·r < maxScryptMemory first; then 128·r and 16·r fit in an
+	// int on every platform.
+	if r > maxScryptMemory/128 {
+		return fmt.Errorf("awslc: scrypt N %d, r %d, p %d needs more than %d bytes", N, r, p, maxScryptMemory)
+	}
 	if 16*r <= 63 && uint64(N) >= uint64(1)<<(16*r) {
 		return fmt.Errorf("awslc: scrypt N %d must be below 2^(16·r) for r %d", N, r)
 	}
-	// 128·r·(N+p+1) <= maxScryptMemory, written so that nothing overflows.
 	blocks := maxScryptMemory / (128 * r)
 	if N > blocks || p+1 > blocks-N {
 		return fmt.Errorf("awslc: scrypt N %d, r %d, p %d needs more than %d bytes", N, r, p, maxScryptMemory)
 	}
-	// N·r·p <= maxScryptWork. The memory bound has held N and r·p each below 2^21, so N·(r·p) fits in an int.
-	if N*(r*p) > maxScryptWork {
+	// N·r·p <= maxScryptWork, written as a division so that it holds for a 32-bit int too (N·r·p reaches
+	// about 2^39 within the memory bound). N >= 2 here.
+	if r*p > maxScryptWork/N {
 		return fmt.Errorf("awslc: scrypt N %d × r %d × p %d is over %d", N, r, p, maxScryptWork)
 	}
 	return nil
