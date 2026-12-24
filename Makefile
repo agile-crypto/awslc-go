@@ -81,7 +81,8 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestDigestKAT TestSHA3KAT TestSHAKEKAT TestSumDoesNotChangeState TestXOFNotEmpty \
 	TestHMACKAT TestCMACKAT TestHKDFKAT TestPBKDF2KAT TestScryptKAT TestSSKDFKAT TestKBKDFKAT TestKDFCostBounds \
 	TestMACResetKeepsKey TestKDFSecretsCrossInOneCall TestKDFRunsOnCallingThread \
-	TestResidueHKDFSecret TestResiduePBKDF2Password TestResidueScryptPassword TestResidueMACKeyAfterClose
+	TestResidueHKDFSecret TestResiduePBKDF2Password TestResidueScryptPassword TestResidueMACKeyAfterClose \
+	TestShimClearsVectorRegisters TestDigestSizeMatchesC
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \

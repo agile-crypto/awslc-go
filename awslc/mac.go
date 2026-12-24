@@ -51,7 +51,9 @@ type macCtx struct {
 }
 
 // NewMAC returns a MAC keyed with key: HMAC over p.Digest, or CMAC over p.Cipher. The key is copied into the
-// C context and nowhere else; the caller may wipe its slice as soon as NewMAC returns.
+// C context and nowhere else; the caller may wipe its slice as soon as NewMAC returns. An HMAC key is at most
+// 64 MiB (maxMACKeyLen), refused in Go before any cgo call; ossl-go sets no such limit. A CMAC key is the
+// cipher's key size.
 func (c *Context) NewMAC(algorithm MACName, key []byte, p MACParams) (*MAC, error) {
 	var m *MAC
 	err := c.open(func() error {

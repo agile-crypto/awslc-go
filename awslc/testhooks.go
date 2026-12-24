@@ -117,6 +117,67 @@ static int awslc_test_plain_mem(void) {
 #include <signal.h>
 static void awslc_test_signal_self(void) { pthread_kill(pthread_self(), SIGURG); }
 
+// awslc_test_leave_vregs is a shim (AWSLC_BEGIN ... AWSLC_END) whose operation loads the 64 bytes at p into
+// vector registers and leaves them there, as AWS-LC's SHA, AES and ChaCha20 assembly leaves key material:
+// xmm12-xmm15 on x86-64, and zmm31 too where AVX-512 is present; v28-v31 on arm64. None of them is used by
+// what AWSLC_END runs before its clear (the drain: ERR_* and snprintf). awslc_test_vregs_after_shim calls
+// the shim and stores the same registers into dump (128 bytes) right after it returns, with nothing in
+// between that uses a vector register, so dump holds what a signal frame would have saved at that moment.
+// awslc_test_vregs_no_clear is the control: the same load and store with no shim, so no AWSLC_END.
+#if defined(__x86_64__)
+__attribute__((noinline, target("avx512f"))) static void test_load_zmm31(const uint8_t *p) {
+  __asm__ volatile("vmovdqu64 (%0), %%zmm31" ::"r"(p) : "xmm31", "memory");
+}
+__attribute__((noinline, target("avx512f"))) static void test_store_zmm31(uint8_t *d) {
+  __asm__ volatile("vmovdqu64 %%zmm31, (%0)" ::"r"(d) : "memory");
+}
+__attribute__((noinline)) static void test_load_xmm12_15(const uint8_t *p) {
+  __asm__ volatile("movdqu (%0), %%xmm12\n\tmovdqu 16(%0), %%xmm13\n\tmovdqu 32(%0), %%xmm14\n\tmovdqu 48(%0), %%xmm15"
+                   ::"r"(p) : "xmm12", "xmm13", "xmm14", "xmm15", "memory");
+}
+__attribute__((noinline)) static void test_store_xmm12_15(uint8_t *d) {
+  __asm__ volatile("movdqu %%xmm12, (%0)\n\tmovdqu %%xmm13, 16(%0)\n\tmovdqu %%xmm14, 32(%0)\n\tmovdqu %%xmm15, 48(%0)"
+                   ::"r"(d) : "memory");
+}
+static void test_load_vregs(const uint8_t *p) {
+  test_load_xmm12_15(p);
+  if (__builtin_cpu_supports("avx512f")) {
+    test_load_zmm31(p);
+  }
+}
+static void test_store_vregs(uint8_t *d) {
+  test_store_xmm12_15(d);
+  if (__builtin_cpu_supports("avx512f")) {
+    test_store_zmm31(d + 64);
+  }
+}
+#elif defined(__aarch64__)
+__attribute__((noinline)) static void test_load_vregs(const uint8_t *p) {
+  __asm__ volatile("ld1 {v28.16b, v29.16b, v30.16b, v31.16b}, [%0]" ::"r"(p) : "v28", "v29", "v30", "v31", "memory");
+}
+__attribute__((noinline)) static void test_store_vregs(uint8_t *d) {
+  __asm__ volatile("st1 {v28.16b, v29.16b, v30.16b, v31.16b}, [%0]" ::"r"(d) : "memory");
+}
+#else
+static void test_load_vregs(const uint8_t *p) { (void)p; }
+static void test_store_vregs(uint8_t *d) { (void)d; }
+#endif
+__attribute__((noinline)) static awslc_res awslc_test_leave_vregs(const uint8_t *p) {
+  AWSLC_BEGIN(res);
+  test_load_vregs(p);
+  res.rc = AWSLC_OK;
+  AWSLC_END(res);
+}
+static int awslc_test_vregs_after_shim(const uint8_t *p, uint8_t *dump) {
+  awslc_res r = awslc_test_leave_vregs(p);
+  test_store_vregs(dump);
+  return r.rc;
+}
+static void awslc_test_vregs_no_clear(const uint8_t *p, uint8_t *dump) {
+  test_load_vregs(p);
+  test_store_vregs(dump);
+}
+
 // ---- SecureBuffer ----
 
 #if defined(__linux__)
@@ -305,6 +366,41 @@ func testPlainOpenSSLMem() bool { return C.awslc_test_plain_mem() == 1 }
 // testSignalSelf sends SIGURG to the calling thread, so that its registers are saved on its signal stack.
 // The caller locks the goroutine to its thread to make that the thread of its previous cgo call.
 func testSignalSelf() { C.awslc_test_signal_self() }
+
+// testVectorRegsAfterShim runs a shim that leaves secret's 64 bytes in vector registers and returns what
+// those registers hold right after the shim returned, as a signal frame would have saved them then
+// (awslc_test_vregs_after_shim). ok is the shim's rc == AWSLC_OK. The dump is C memory the caller frees with
+// the returned function, which wipes it first.
+func testVectorRegsAfterShim(secret []byte) (dump []byte, ok bool, free func()) {
+	return testVectorRegsDump(secret, true)
+}
+
+// testVectorRegsNoClear is testVectorRegsAfterShim without the shim, so without AWSLC_END's clear: the
+// control that shows the dump holds what a missing clear leaves.
+func testVectorRegsNoClear(secret []byte) (dump []byte, free func()) {
+	dump, _, free = testVectorRegsDump(secret, false)
+	return dump, free
+}
+
+func testVectorRegsDump(secret []byte, shim bool) ([]byte, bool, func()) {
+	if len(secret) != 64 {
+		panic("testVectorRegs: want exactly 64 bytes")
+	}
+	d := (*C.uint8_t)(C.calloc(128, 1))
+	if d == nil {
+		panic("testVectorRegs: calloc")
+	}
+	ok := true
+	if shim {
+		ok = C.awslc_test_vregs_after_shim((*C.uint8_t)(unsafe.Pointer(&secret[0])), d) == C.AWSLC_OK
+	} else {
+		C.awslc_test_vregs_no_clear((*C.uint8_t)(unsafe.Pointer(&secret[0])), d)
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(d)), 128), ok, func() {
+		C.awslc_cleanse(unsafe.Pointer(d), 128)
+		C.free(unsafe.Pointer(d))
+	}
+}
 
 // testSecureLive returns the balance counter: SecureBuffers made and not released.
 func testSecureLive() int64 { return secureLive.Load() }
