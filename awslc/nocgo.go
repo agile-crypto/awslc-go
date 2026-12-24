@@ -129,3 +129,64 @@ func (k *Key) MarshalRawPrivateKey() ([]byte, error) { return nil, ErrUnavailabl
 func (k *Key) MarshalRawPublicKey() ([]byte, error) { return nil, ErrUnavailable }
 
 func unavailable() error { return ErrUnavailable }
+
+// RSAPadding selects an RSA signature scheme.
+type RSAPadding int
+
+const (
+	// RSAPSS is RSASSA-PSS, the default.
+	RSAPSS RSAPadding = iota
+	// RSAPKCS1v15 is the legacy PKCS#1 v1.5 scheme.
+	RSAPKCS1v15
+)
+
+// PSSSaltLength selects the RSA-PSS salt length.
+type PSSSaltLength int
+
+const (
+	PSSSaltLengthHash PSSSaltLength = 0
+	PSSSaltLengthMax  PSSSaltLength = -1
+)
+
+// SignatureFormat selects how an ECDSA signature is encoded.
+type SignatureFormat int
+
+const (
+	// SignatureDER is SEC 1's ASN.1 SEQUENCE of two INTEGERs, the default.
+	SignatureDER SignatureFormat = iota
+	// SignatureP1363 is r and s as fixed-width big-endian integers.
+	SignatureP1363
+)
+
+func (f SignatureFormat) String() string {
+	if f == SignatureP1363 {
+		return "IEEE P1363"
+	}
+	return "DER"
+}
+
+// SignOptions configures a signature.
+type SignOptions struct {
+	Digest        DigestName
+	Context       []byte
+	Prehash       bool
+	Padding       RSAPadding
+	PSSSaltLen    PSSSaltLength
+	MGF1Hash      DigestName
+	Format        SignatureFormat
+	Deterministic bool
+}
+
+// Sign returns ErrUnavailable.
+func (k *Key) Sign(msg []byte, opts *SignOptions) ([]byte, error) { return nil, ErrUnavailable }
+
+// Verify returns ErrUnavailable.
+func (k *Key) Verify(msg, sig []byte, opts *SignOptions) error { return ErrUnavailable }
+
+// SignDigest returns ErrUnavailable.
+func (k *Key) SignDigest(digest []byte, opts *SignOptions) ([]byte, error) {
+	return nil, ErrUnavailable
+}
+
+// VerifyDigest returns ErrUnavailable.
+func (k *Key) VerifyDigest(digest, sig []byte, opts *SignOptions) error { return ErrUnavailable }

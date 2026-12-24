@@ -834,3 +834,290 @@ awslc_res awslc_raw_public(const EVP_PKEY *key, uint8_t *out, size_t cap) {
 }
 
 void awslc_key_free(EVP_PKEY *key) { EVP_PKEY_free(key); }
+
+// ---- Signatures ----
+//
+// Every shim here is class service: its bracket (AWSLC_SERVICE) holds the one EVP_DigestSign,
+// EVP_DigestVerify, EVP_PKEY_sign or EVP_PKEY_verify call, and nothing that parses or builds a key runs
+// inside it (F-56). Options were checked in Go (checkSignOptions); the shims apply them.
+
+#include <openssl/ecdsa.h>
+
+// The largest DER ECDSA signature (P-521): SEQUENCE { INTEGER r, INTEGER s }, 66-byte coordinates.
+#define AWSLC_MAX_ECDSA_DER 141
+
+// ph_key builds the EVP_PKEY_ED25519PH key an Ed25519 key signs (private) or verifies (public) with. The raw
+// key passes through a stack buffer that is wiped before return. It runs before any bracket: making an
+// Ed25519 key hashes its seed, which moves the indicator (F-56).
+static EVP_PKEY *ph_key(const EVP_PKEY *key, int private) {
+  uint8_t raw[32];
+  size_t n = sizeof(raw);
+  EVP_PKEY *ph = NULL;
+  int ok = private ? EVP_PKEY_get_raw_private_key(key, raw, &n) : EVP_PKEY_get_raw_public_key(key, raw, &n);
+  if (ok && n == sizeof(raw)) {
+    ph = private ? EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519PH, NULL, raw, n)
+                 : EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519PH, NULL, raw, n);
+  }
+  OPENSSL_cleanse(raw, sizeof(raw));
+  return ph;
+}
+
+// apply_sign_opts sets the RSA padding, PSS salt and MGF1 digest, and the signing context, on a sign or
+// verify ctx. The digest itself is set by the caller (EVP_DigestSignInit or EVP_PKEY_CTX_set_signature_md).
+static int apply_sign_opts(EVP_PKEY_CTX *pctx, int id, const awslc_sign_opts *o) {
+  if (id == EVP_PKEY_RSA || id == EVP_PKEY_RSA_PSS) {
+    if (!o->pss) {
+      return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING);
+    }
+    const EVP_MD *mgf1 = awslc_digest(o->mgf1 != 0 ? o->mgf1 : o->digest);
+    return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) &&
+           EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, o->saltlen) && mgf1 != NULL &&
+           EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, mgf1);
+  }
+  if (o->context != NULL && (id == EVP_PKEY_ED25519PH || id == EVP_PKEY_PQDSA)) {
+    return EVP_PKEY_CTX_set1_signature_context_string(pctx, o->context, o->context_len);
+  }
+  return 1;
+}
+
+// der_to_p1363 writes the DER ECDSA signature der as r||s, each coord bytes, into out (cap bytes).
+static int der_to_p1363(const uint8_t *der, size_t n, int coord, uint8_t *out, size_t cap, size_t *outlen) {
+  ECDSA_SIG *s = ECDSA_SIG_from_bytes(der, n);
+  const BIGNUM *r = NULL, *ss = NULL;
+  int ok = 0;
+  if (s != NULL && coord > 0 && cap >= 2 * (size_t)coord) {
+    ECDSA_SIG_get0(s, &r, &ss);
+    ok = BN_bn2bin_padded(out, coord, r) && BN_bn2bin_padded(out + coord, coord, ss);
+    *outlen = ok ? 2 * (size_t)coord : 0;
+  }
+  ECDSA_SIG_free(s);
+  return ok;
+}
+
+// p1363_to_der turns r||s (2*coord bytes) into a DER signature in a new buffer (*der, *n; OPENSSL_free it).
+// It returns 0 for a signature of the wrong length.
+static int p1363_to_der(const uint8_t *sig, size_t siglen, int coord, uint8_t **der, size_t *n) {
+  ECDSA_SIG *s = NULL;
+  BIGNUM *r = NULL, *ss = NULL;
+  int ok = 0;
+  *der = NULL;
+  if (coord <= 0 || siglen != 2 * (size_t)coord) {
+    return 0;
+  }
+  s = ECDSA_SIG_new();
+  r = BN_bin2bn(sig, coord, NULL);
+  ss = BN_bin2bn(sig + coord, coord, NULL);
+  if (s != NULL && r != NULL && ss != NULL && ECDSA_SIG_set0(s, r, ss)) {
+    r = ss = NULL;  // owned by s
+    ok = ECDSA_SIG_to_bytes(der, n, s);
+  }
+  BN_free(r);
+  BN_free(ss);
+  ECDSA_SIG_free(s);
+  return ok;
+}
+
+// sign_init sets up md for EVP_DigestSign (verify = 0) or EVP_DigestVerify (verify = 1) with key, or with the
+// Ed25519ph key it builds into *ph.
+static int sign_init(EVP_MD_CTX *md, EVP_PKEY *key, const awslc_sign_opts *o, int verify, EVP_PKEY **ph) {
+  EVP_PKEY *k = key;
+  const EVP_MD *dg = o->digest != 0 ? awslc_digest(o->digest) : NULL;
+  if (o->prehash) {
+    if (EVP_PKEY_id(key) != EVP_PKEY_ED25519 || (*ph = ph_key(key, !verify)) == NULL) {
+      OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+      return 0;
+    }
+    k = *ph;
+    dg = EVP_sha512();
+  }
+  EVP_PKEY_CTX *pctx = NULL;
+  int ok = verify ? EVP_DigestVerifyInit(md, &pctx, dg, NULL, k) : EVP_DigestSignInit(md, &pctx, dg, NULL, k);
+  return ok && apply_sign_opts(pctx, EVP_PKEY_id(k), o);
+}
+
+awslc_res awslc_sign(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n, uint8_t *out,
+                     size_t cap) {
+  AWSLC_BEGIN(res);
+  EVP_MD_CTX md;
+  EVP_PKEY *ph = NULL;
+  uint8_t der[AWSLC_MAX_ECDSA_DER];
+  EVP_MD_CTX_init(&md);
+  res.rc = AWSLC_FAIL;
+  if (!sign_init(&md, key, o, 0, &ph)) {
+    goto out;
+  }
+  uint8_t *dst = o->p1363 ? der : out;
+  size_t len = o->p1363 ? sizeof(der) : cap;
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_DigestSign(&md, dst, &len, msg, n));
+  if (rc != 1) {
+    goto out;
+  }
+  if (o->p1363) {
+    if (!der_to_p1363(der, len, o->coord, out, cap, &len)) {
+      goto out;
+    }
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  EVP_MD_CTX_cleanup(&md);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_verify(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n,
+                       const uint8_t *sig, size_t siglen) {
+  AWSLC_BEGIN(res);
+  EVP_MD_CTX md;
+  EVP_PKEY *ph = NULL;
+  uint8_t *der = NULL;
+  size_t derlen = 0;
+  EVP_MD_CTX_init(&md);
+  res.rc = AWSLC_FAIL;
+  if (o->p1363) {
+    if (!p1363_to_der(sig, siglen, o->coord, &der, &derlen)) {
+      res.rc = AWSLC_VERIFY_FAIL;  // a malformed signature is a rejection
+      goto out;
+    }
+    sig = der;
+    siglen = derlen;
+  }
+  if (!sign_init(&md, key, o, 1, &ph)) {
+    goto out;
+  }
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_DigestVerify(&md, sig, siglen, msg, n));
+  res.rc = rc == 1 ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  OPENSSL_free(der);
+  EVP_MD_CTX_cleanup(&md);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+// digest_key_ok is the C half of R27: the digest shims sign or verify only with RSA, RSA-PSS, EC and
+// Ed25519ph keys. An ML-DSA key (EVP_PKEY_sign there signs an external mu, F-57) or a pure Ed25519 key never
+// reaches EVP_PKEY_sign or EVP_PKEY_verify.
+static int digest_key_ok(const EVP_PKEY *k) {
+  switch (EVP_PKEY_id(k)) {
+    case EVP_PKEY_RSA:
+    case EVP_PKEY_RSA_PSS:
+    case EVP_PKEY_EC:
+    case EVP_PKEY_ED25519PH:
+      return 1;
+    default:
+      OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+      return 0;
+  }
+}
+
+// digest_init makes the EVP_PKEY_sign (verify = 0) or EVP_PKEY_verify (verify = 1) ctx for a digest of n
+// bytes, with the Ed25519ph key it builds into *ph. It returns NULL, having pushed an error, for a key the
+// digest shims do not serve.
+static EVP_PKEY_CTX *digest_init(EVP_PKEY *key, const awslc_sign_opts *o, size_t n, int verify, EVP_PKEY **ph) {
+  EVP_PKEY *k = key;
+  if (o->prehash && EVP_PKEY_id(key) == EVP_PKEY_ED25519) {
+    if ((*ph = ph_key(key, !verify)) == NULL) {
+      return NULL;
+    }
+    k = *ph;
+  }
+  if (!digest_key_ok(k)) {
+    return NULL;
+  }
+  EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new(k, NULL);
+  int id = EVP_PKEY_id(k);
+  int ok = pctx != NULL && (verify ? EVP_PKEY_verify_init(pctx) : EVP_PKEY_sign_init(pctx));
+  if (ok && (id == EVP_PKEY_RSA || id == EVP_PKEY_RSA_PSS || id == EVP_PKEY_EC)) {
+    const EVP_MD *dg = awslc_digest(o->digest);
+    ok = dg != NULL && EVP_MD_size(dg) == n && EVP_PKEY_CTX_set_signature_md(pctx, dg);
+    if (dg != NULL && EVP_MD_size(dg) != n) {
+      OPENSSL_PUT_ERROR(EVP, EVP_R_INVALID_BUFFER_SIZE);
+    }
+  } else if (ok && id == EVP_PKEY_ED25519PH && n != 64) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_INVALID_BUFFER_SIZE);
+    ok = 0;
+  }
+  // No other key type gets here: digest_key_ok above is the only thing between it and EVP_PKEY_sign.
+  if (!ok || !apply_sign_opts(pctx, id, o)) {
+    EVP_PKEY_CTX_free(pctx);
+    return NULL;
+  }
+  return pctx;
+}
+
+awslc_res awslc_sign_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n, uint8_t *out,
+                            size_t cap) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY *ph = NULL;
+  uint8_t der[AWSLC_MAX_ECDSA_DER];
+  res.rc = AWSLC_FAIL;
+  EVP_PKEY_CTX *pctx = digest_init(key, o, n, 0, &ph);
+  if (pctx == NULL) {
+    goto out;
+  }
+  // The key type is checked once more right at the call (R27), so no edit of digest_init can route another
+  // key type to EVP_PKEY_sign.
+  if (!digest_key_ok(EVP_PKEY_CTX_get0_pkey(pctx))) {
+    goto out;
+  }
+  uint8_t *dst = o->p1363 ? der : out;
+  size_t len = o->p1363 ? sizeof(der) : cap;
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_PKEY_sign(pctx, dst, &len, dg, n));
+  if (rc != 1) {
+    goto out;
+  }
+  if (o->p1363 && !der_to_p1363(der, len, o->coord, out, cap, &len)) {
+    goto out;
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+    res.outlen = 0;
+  }
+  EVP_PKEY_CTX_free(pctx);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_verify_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n,
+                              const uint8_t *sig, size_t siglen) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY *ph = NULL;
+  uint8_t *der = NULL;
+  size_t derlen = 0;
+  res.rc = AWSLC_FAIL;
+  EVP_PKEY_CTX *pctx = digest_init(key, o, n, 1, &ph);
+  if (pctx == NULL || !digest_key_ok(EVP_PKEY_CTX_get0_pkey(pctx))) {
+    goto out;
+  }
+  if (o->p1363) {
+    if (!p1363_to_der(sig, siglen, o->coord, &der, &derlen)) {
+      res.rc = AWSLC_VERIFY_FAIL;
+      goto out;
+    }
+    sig = der;
+    siglen = derlen;
+  }
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_PKEY_verify(pctx, sig, siglen, dg, n));
+  res.rc = rc == 1 ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  OPENSSL_free(der);
+  EVP_PKEY_CTX_free(pctx);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
