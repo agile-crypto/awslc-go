@@ -8,6 +8,8 @@ package awslc
 import "C"
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"unsafe"
@@ -236,26 +238,100 @@ func (c *Context) ParseSPKIPublicKey(der []byte) (*Key, error) {
 	})
 }
 
-// fromPEM decodes one PEM block with the given label, parses its DER and wipes it. A closed Context is
+// fromPEM reads one PEM block with the given label, parses its DER and wipes it. A closed Context is
 // ErrClosed before the PEM is read.
+//
+// The block is found and decoded here rather than by encoding/pem, so that every buffer that holds the key
+// is ours to wipe on every path: encoding/pem's Decode drops its decoded buffer without wiping it when the
+// base64 is bad, and returns a decoded block that the caller must wipe even when it is refused (another
+// label, a second block). Here a block under another label, with headers, or followed by another block is
+// refused before any base64 is decoded, and the decoded bytes, and the base64 gathered from the lines, are
+// wiped whatever the outcome. Lines may end in CRLF; spaces and tabs inside the base64 are skipped, as
+// encoding/pem skips them; text before the BEGIN line and after the END line is ignored.
 func (c *Context) fromPEM(op, label string, text []byte, parse func([]byte) (*Key, error)) (*Key, error) {
 	if err := c.open(func() error { return nil }); err != nil {
 		return nil, err
 	}
-	block, rest := pem.Decode(text)
-	if block == nil || block.Type != label {
-		return nil, fmt.Errorf("awslc: %s: no PEM %q block", op, label)
+	b64, rest, err := pemBody(label, text)
+	defer Zero(b64)
+	if err != nil {
+		return nil, fmt.Errorf("awslc: %s: %w", op, err)
 	}
-	defer Zero(block.Bytes)
-	if len(block.Headers) != 0 {
-		return nil, fmt.Errorf("awslc: %s: PEM headers (encrypted keys) are not supported", op)
+	if bytes.Contains(rest, pemBegin) {
+		return nil, fmt.Errorf("awslc: %s: more than one PEM block", op)
 	}
-	if len(rest) != 0 {
-		if b, _ := pem.Decode(rest); b != nil {
-			return nil, fmt.Errorf("awslc: %s: more than one PEM block", op)
+	der := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+	defer Zero(der)
+	n, err := base64.StdEncoding.Decode(der, b64)
+	if err != nil {
+		return nil, fmt.Errorf("awslc: %s: PEM %q block: bad base64", op, label)
+	}
+	return parse(der[:n])
+}
+
+var (
+	pemBegin = []byte("-----BEGIN ")
+	pemEnd   = []byte("-----END ")
+	pemDash  = []byte("-----")
+)
+
+// pemLine returns data's first line without its line end and trailing spaces and tabs, and the rest.
+func pemLine(data []byte) (line, rest []byte) {
+	line, rest, _ = bytes.Cut(data, []byte{'\n'})
+	return bytes.TrimRight(line, " \t\r"), rest
+}
+
+// pemBody finds the first PEM BEGIN line in text and returns the base64 of its block, gathered from its
+// lines with spaces and tabs removed into a new buffer the caller wipes, and the text after its END line.
+// The block must have the given label, no headers and an END line with the same label. Nothing is decoded.
+func pemBody(label string, text []byte) (b64, rest []byte, err error) {
+	rest = text
+	for {
+		if len(rest) == 0 {
+			return nil, nil, fmt.Errorf("no PEM %q block", label)
+		}
+		var line []byte
+		line, rest = pemLine(rest)
+		if !bytes.HasPrefix(line, pemBegin) {
+			continue
+		}
+		if string(line) != string(pemBegin)+label+string(pemDash) {
+			return nil, nil, fmt.Errorf("no PEM %q block", label)
+		}
+		break
+	}
+	end := string(pemEnd) + label + string(pemDash)
+	size := 0
+	for body := rest; len(body) > 0; {
+		var line []byte
+		line, body = pemLine(body)
+		if string(line) == end {
+			break
+		}
+		size += len(line)
+	}
+	b64 = make([]byte, 0, size)
+	for {
+		if len(rest) == 0 {
+			return b64, nil, fmt.Errorf("PEM %q block has no END line", label)
+		}
+		var line []byte
+		line, rest = pemLine(rest)
+		if string(line) == end {
+			return b64, rest, nil
+		}
+		if bytes.HasPrefix(line, pemEnd) || bytes.HasPrefix(line, pemBegin) {
+			return b64, nil, fmt.Errorf("PEM %q block has no END line", label)
+		}
+		if bytes.IndexByte(line, ':') >= 0 {
+			return b64, nil, fmt.Errorf("PEM headers (encrypted keys) are not supported")
+		}
+		for _, ch := range line {
+			if ch != ' ' && ch != '\t' {
+				b64 = append(b64, ch)
+			}
 		}
 	}
-	return parse(block.Bytes)
 }
 
 // ParsePKCS8PrivateKeyPEM parses PEM "PRIVATE KEY".
@@ -273,23 +349,35 @@ func (c *Context) ParseSPKIPublicKeyPEM(text []byte) (*Key, error) {
 	return c.fromPEM("ParseSPKIPublicKeyPEM", pemSPKI, text, c.ParseSPKIPublicKey)
 }
 
-// checkRawAlg refuses, in Go, a raw parse of a key type that has no raw encoding.
-func checkRawAlg(op string, alg KeyAlgorithm, raw []byte, lens map[KeyAlgorithm]int) error {
+// checkRawAlg refuses, in Go, a raw parse of a key type that has no raw encoding, or of the wrong length
+// (R13): the length lens gives, or 32 bytes (the seed) for an ML-DSA private key.
+func checkRawAlg(op string, alg KeyAlgorithm, raw []byte, lens map[KeyAlgorithm]int, private bool) error {
 	if _, ok := lens[alg]; !ok {
 		return fmt.Errorf("awslc: %s: %v keys have no raw encoding", op, alg)
 	}
 	if len(raw) == 0 {
 		return fmt.Errorf("awslc: %s: empty input", op)
 	}
+	if n := lens[alg]; len(raw) != n && !(private && isMLDSAAlg(alg) && len(raw) == mldsaSeedLen) {
+		if private && isMLDSAAlg(alg) {
+			return fmt.Errorf("awslc: %s: %v key is %d bytes, want %d (the seed) or %d", op, alg, len(raw), mldsaSeedLen, n)
+		}
+		return fmt.Errorf("awslc: %s: %v key is %d bytes, want %d", op, alg, len(raw), n)
+	}
 	return nil
 }
+
+// mldsaSeedLen is the length of an ML-DSA private key's seed (FIPS 204 xi).
+const mldsaSeedLen = 32
+
+func isMLDSAAlg(a KeyAlgorithm) bool { return a == MLDSA44 || a == MLDSA65 || a == MLDSA87 }
 
 // ParseRawPrivateKey builds a key from a raw private key: Ed25519's 32-byte seed, or an ML-DSA 32-byte
 // seed or expanded private key.
 func (c *Context) ParseRawPrivateKey(alg KeyAlgorithm, raw []byte) (*Key, error) {
 	var k *Key
 	err := c.open(func() error {
-		if err := checkRawAlg("ParseRawPrivateKey", alg, raw, rawPrivateLen); err != nil {
+		if err := checkRawAlg("ParseRawPrivateKey", alg, raw, rawPrivateLen, true); err != nil {
 			return err
 		}
 		var out *C.EVP_PKEY
@@ -308,7 +396,7 @@ func (c *Context) ParseRawPrivateKey(alg KeyAlgorithm, raw []byte) (*Key, error)
 func (c *Context) ParseRawPublicKey(alg KeyAlgorithm, raw []byte) (*Key, error) {
 	var k *Key
 	err := c.open(func() error {
-		if err := checkRawAlg("ParseRawPublicKey", alg, raw, rawPublicLen); err != nil {
+		if err := checkRawAlg("ParseRawPublicKey", alg, raw, rawPublicLen, false); err != nil {
 			return err
 		}
 		var out *C.EVP_PKEY

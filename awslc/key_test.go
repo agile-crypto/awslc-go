@@ -127,7 +127,7 @@ func TestGenerateKeyReportsType(t *testing.T) {
 		{EC, []KeyOption{WithGroup(P256)}, 256, 0},
 		{EC, []KeyOption{WithGroup(P384)}, 384, 0},
 		{EC, []KeyOption{WithGroup(P521)}, 521, 0},
-		{Ed25519, nil, 0, 64},
+		{Ed25519, nil, 256, 64}, // 256 as ossl-go reports it, not AWS-LC's 253
 		{MLDSA44, nil, 1312 * 8, 2420},
 		{MLDSA65, nil, 1952 * 8, 3309},
 		{MLDSA87, nil, 2592 * 8, 4627},
@@ -169,5 +169,31 @@ func TestGenerateKeyReportsType(t *testing.T) {
 	}
 	if _, err := ctx.GenerateKey(Ed25519); !errors.Is(err, ErrClosed) {
 		t.Errorf("GenerateKey on a closed Context = %v, want ErrClosed", err)
+	}
+}
+
+// TestRSABitsOptionBoundaries checks the RSA sizes checkKeyOptions accepts in Go: both ends of 2048..16384
+// are accepted, and a size that is not a multiple of 128 is refused before any cgo call, because AWS-LC
+// rounds it down and would return a smaller key than asked with no error (rsa.h: "3071 bits will provide a
+// key that is 2944 bits"). checkKeyOptions is called directly, so no 16384-bit key is generated.
+func TestRSABitsOptionBoundaries(t *testing.T) {
+	for _, bits := range []int{minRSABits, 3072, 4096, maxRSABits} {
+		if got, _, err := checkKeyOptions(RSA, []KeyOption{WithRSABits(bits)}); err != nil || got != bits {
+			t.Errorf("checkKeyOptions(RSA, WithRSABits(%d)) = %d, %v; want %d, nil", bits, got, err, bits)
+		}
+	}
+	for _, bits := range []int{2049, 2944 + 1, 3000, 4095, maxRSABits - 1} {
+		before := runtime.NumCgoCall()
+		k, err := Default.GenerateKey(RSA, WithRSABits(bits))
+		calls := runtime.NumCgoCall() - before
+		if err == nil {
+			b, _ := k.Bits()
+			k.Close()
+			t.Errorf("GenerateKey(RSA, WithRSABits(%d)) = a %d-bit key, nil; want an error", bits, b)
+			continue
+		}
+		if calls != 0 {
+			t.Errorf("GenerateKey(RSA, WithRSABits(%d)) made %d cgo calls before refusing; want 0", bits, calls)
+		}
 	}
 }

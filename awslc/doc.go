@@ -63,8 +63,10 @@
 // does), SPKI and raw. An ML-DSA key is written in OpenSSL 3.5's default PKCS#8 form, seed and expanded key
 // (AWS-LC's own form is the seed only); one parsed without its seed is written with the expanded key only,
 // as OpenSSL does. Every ML-DSA form OpenSSL writes is read. Parsed DER is read in place, and private-key
-// output is wiped in C after its one copy into the returned slice; PEM text (encoding/pem) may leave Go
-// copies of the key, so Zero it when done.
+// output is wiped in C after its one copy into the returned slice. The PEM parsers read the block
+// themselves (not through encoding/pem) and wipe the base64 and DER they decode on every path, a refused
+// input included; the PEM text the caller passes, and the text the PEM marshallers return, hold the key:
+// Zero them when done.
 //
 // The parsers differ from ossl-go's in four ways, all deliberate:
 //
