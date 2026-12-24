@@ -311,4 +311,52 @@ awslc_res awslc_digest_oneshot(int id, const uint8_t *p, size_t n, uint8_t *out,
 // awslc_digest_xof_oneshot writes outn bytes of XOF id over the n bytes at p to out and sets outlen.
 awslc_res awslc_digest_xof_oneshot(int id, const uint8_t *p, size_t n, uint8_t *out, size_t outn);
 
+// ---- MACs (mac.go) ----
+//
+// A MAC owns one HMAC_CTX or CMAC_CTX, keyed once in awslc_mac_new; Go keeps no copy of the key. Sum
+// finalises a copy, so the state does not change, and wipes the copy. Reset restarts the message under the
+// same key: HMAC_Init_ex(ctx, NULL, 0, NULL, NULL) for HMAC, CMAC_Reset for CMAC.
+
+// Kinds of MAC context: the MACName values of names.go.
+enum { AWSLC_MAC_HMAC = 1, AWSLC_MAC_CMAC = 2 };
+
+// awslc_mac_new keys a MAC of kind over alg (a digest id for HMAC, a cipher id of AES-*-CBC for CMAC) with
+// the keylen bytes at key. On success *out is the context and *size, *block its output and block sizes.
+awslc_res awslc_mac_new(int kind, int alg, const uint8_t *key, size_t keylen, void **out, size_t *size,
+                        size_t *block);
+
+// awslc_mac_update adds n bytes at p to the message.
+awslc_res awslc_mac_update(int kind, void *ctx, const uint8_t *p, size_t n);
+
+// awslc_mac_sum writes the MAC of the message so far to out (cap bytes, at least EVP_MAX_MD_SIZE) and sets
+// outlen. ctx is not changed.
+awslc_res awslc_mac_sum(int kind, const void *ctx, uint8_t *out, size_t cap);
+
+// awslc_mac_reset starts a new message under the same key.
+awslc_res awslc_mac_reset(int kind, void *ctx);
+
+// awslc_mac_free wipes the context, its key schedule included, and frees it. NULL is a no-op.
+void awslc_mac_free(int kind, void *ctx);
+
+// ---- KDFs (kdf.go) ----
+//
+// Each KDF is one call over the caller's Go memory: every input, the secret included, is a (ptr, len)
+// argument, and the output is written into the caller's n-byte buffer. Nothing is copied into C memory the
+// shim allocates, so no KDF leaves a C copy of its secret. On failure the output buffer is wiped.
+
+awslc_res awslc_hkdf(int md, const uint8_t *secret, size_t secret_len, const uint8_t *salt, size_t salt_len,
+                     const uint8_t *info, size_t info_len, uint8_t *out, size_t n);
+awslc_res awslc_hkdf_expand(int md, const uint8_t *prk, size_t prk_len, const uint8_t *info, size_t info_len,
+                            uint8_t *out, size_t n);
+awslc_res awslc_pbkdf2(int md, const uint8_t *password, size_t password_len, const uint8_t *salt,
+                       size_t salt_len, uint32_t iterations, uint8_t *out, size_t n);
+awslc_res awslc_scrypt(const uint8_t *password, size_t password_len, const uint8_t *salt, size_t salt_len,
+                       uint64_t N, uint64_t r, uint64_t p, size_t max_mem, uint8_t *out, size_t n);
+awslc_res awslc_sskdf_digest(int md, const uint8_t *secret, size_t secret_len, const uint8_t *info,
+                             size_t info_len, uint8_t *out, size_t n);
+awslc_res awslc_sskdf_hmac(int md, const uint8_t *secret, size_t secret_len, const uint8_t *info,
+                           size_t info_len, const uint8_t *salt, size_t salt_len, uint8_t *out, size_t n);
+awslc_res awslc_kbkdf_ctr_hmac(int md, const uint8_t *secret, size_t secret_len, const uint8_t *info,
+                               size_t info_len, uint8_t *out, size_t n);
+
 #endif  // AWSLC_GO_SHIM_H

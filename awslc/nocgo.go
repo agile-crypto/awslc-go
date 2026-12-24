@@ -270,3 +270,82 @@ func Digest(name DigestName, data []byte) ([]byte, error) { return nil, ErrUnava
 
 // DigestXOF returns ErrUnavailable in a build without cgo.
 func DigestXOF(name DigestName, data []byte, n int) ([]byte, error) { return nil, ErrUnavailable }
+
+// MACParams names what a MAC runs over: Digest for HMAC, Cipher for CMAC.
+type MACParams struct {
+	Digest DigestName
+	Cipher CipherName
+}
+
+// MAC is unavailable in a build without cgo.
+type MAC struct{}
+
+// NewMAC returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) NewMAC(algorithm MACName, key []byte, p MACParams) (*MAC, error) {
+	return nil, c.open(func() error { return ErrUnavailable })
+}
+
+// Name returns 0.
+func (m *MAC) Name() MACName { return 0 }
+
+// Size returns 0.
+func (m *MAC) Size() int { return 0 }
+
+// BlockSize returns 0.
+func (m *MAC) BlockSize() int { return 0 }
+
+// Write returns ErrUnavailable.
+func (m *MAC) Write(p []byte) (int, error) { return 0, ErrUnavailable }
+
+// Sum returns b unchanged.
+func (m *MAC) Sum(b []byte) []byte { return b }
+
+// Reset does nothing.
+func (m *MAC) Reset() {}
+
+// Err returns ErrUnavailable.
+func (m *MAC) Err() error { return ErrUnavailable }
+
+// Close returns nil.
+func (m *MAC) Close() error { return nil }
+
+// kdfUnavailable is what every KDF returns in a build without cgo: ErrClosed on a closed or nil Context,
+// ErrUnavailable otherwise.
+func (c *Context) kdfUnavailable() ([]byte, error) {
+	return nil, c.open(func() error { return ErrUnavailable })
+}
+
+// HKDF returns ErrUnavailable in a build without cgo.
+func (c *Context) HKDF(digest DigestName, secret, salt, info []byte, n int) ([]byte, error) {
+	return c.kdfUnavailable()
+}
+
+// HKDFExpand returns ErrUnavailable in a build without cgo.
+func (c *Context) HKDFExpand(digest DigestName, prk, info []byte, n int) ([]byte, error) {
+	return c.kdfUnavailable()
+}
+
+// PBKDF2 returns ErrUnavailable in a build without cgo.
+func (c *Context) PBKDF2(digest DigestName, password, salt []byte, iterations, n int) ([]byte, error) {
+	return c.kdfUnavailable()
+}
+
+// Scrypt returns ErrUnavailable in a build without cgo.
+func (c *Context) Scrypt(password, salt []byte, N, r, p, n int) ([]byte, error) {
+	return c.kdfUnavailable()
+}
+
+// SSKDFDigest returns ErrUnavailable in a build without cgo.
+func (c *Context) SSKDFDigest(digest DigestName, secret, info []byte, n int) ([]byte, error) {
+	return c.kdfUnavailable()
+}
+
+// SSKDFHMAC returns ErrUnavailable in a build without cgo.
+func (c *Context) SSKDFHMAC(digest DigestName, secret, info, salt []byte, n int) ([]byte, error) {
+	return c.kdfUnavailable()
+}
+
+// KBKDF returns ErrUnavailable in a build without cgo.
+func (c *Context) KBKDF(digest DigestName, secret, info []byte, n int) ([]byte, error) {
+	return c.kdfUnavailable()
+}

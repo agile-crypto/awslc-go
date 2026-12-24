@@ -16,3 +16,40 @@ NIST CAVP response files, byte-oriented, downloaded 2026-12-23 from
 
 The LongMsg and Monte Carlo files are left out (size); the ShortMsg files cover every message length from 0
 to one block and more, and the VariableOut files every output length the CAVP tests.
+
+## rfc/: RFC test vectors (MAC and KDF, step 2)
+
+Written out as FileTest blocks from the RFC texts at `https://www.rfc-editor.org/rfc/rfcNNNN.txt`, fetched
+2026-12-23, and each value checked against Python's `hashlib`/`hmac` (except CMAC, which it lacks):
+
+| File | Source | sha256 of the RFC text |
+|---|---|---|
+| `hmac_rfc4231.txt` | RFC 4231 §4.2-4.8, HMAC-SHA-224/256/384/512 (test case 5 truncated to 128 bits) | `72178527ce93500e730bc8eb182b857e583096d652b64ece0879c52ba1df973b` |
+| `cmac_rfc4493.txt` | RFC 4493 §4, AES-CMAC examples 1-4 | `252850ac038a44e931fdce6cb02b444a18ed1da0c9e212bfdd1da0ed3366fc1c` |
+| `hkdf_rfc5869.txt` | RFC 5869 appendix A.1-A.3 | `7a40eb3835b35fc947eb12a2ed614db079d43b26e50dbc537c31fba16397089c` |
+| `pbkdf2_rfc6070_rfc7914.txt` | RFC 6070 §2 (SHA-1), RFC 7914 §11 (SHA-256) | `e8cb0810032ad90f0fbd2001e7a42a079b6551064225e12b2a1ad4a7cb9105ea`, `df55932f8b6a5d271f36a634d91a25903724e189ba6c120bf7257cd47f10b197` |
+| `scrypt_rfc7914.txt` | RFC 7914 §12 | `df55932f8b6a5d271f36a634d91a25903724e189ba6c120bf7257cd47f10b197` |
+
+Two cases are left out on purpose, as each file says: RFC 6070's 16,777,216-iteration PBKDF2 and RFC 7914's
+N = 1,048,576 scrypt are above the binding's cost bounds, which `TestKDFCostBounds` checks instead.
+
+## awslc/: AWS-LC v5.18.0 test data (SSKDF and KBKDF)
+
+Copied unchanged from the pinned release (`AWSLC_VERSION`: tag v5.18.0, commit
+`aab3ef02096e74352532e22ed1664588d65aad90`):
+
+| File | Path in AWS-LC | sha256 |
+|---|---|---|
+| `sskdf.txt` | `crypto/fipsmodule/kdf/test/sskdf.txt` | `e627b8a75b44ece9808cb6de8c30b65ebe054a51a8a66f9ca6713ff0ff20444c` |
+| `kbkdf_counter.txt` | `crypto/fipsmodule/kdf/test/kbkdf_counter.txt` | `9561e0350e4fe2b81dca3a0fbb86ed5aa2b207cb72ada747814662f8661e995e` |
+
+## wycheproof/: Project Wycheproof
+
+Copied unchanged from AWS-LC v5.18.0's `third_party/wycheproof_testvectors/` (its `METADATA`: Wycheproof
+commit `eb35c25e05d17dc05fdf42f40ff4cbb3a959c096`), with Wycheproof's `LICENSE` (Apache 2.0):
+
+| File | sha256 |
+|---|---|
+| `aes_cmac_test.json` | `1a2b0738dd0c84190d665a43762002d48186391ab2f3c67e454b3d5e07b3969f` |
+| `hmac_sha256_test.json` | `38f4cae1be5726d0af0c3e8967d4124157c0855736dccc6a7d0b40b8739bf93c` |
+| `hkdf_sha256_test.json` | `8b41311d8d185d482d43a4c7f6cbd1de535ecd0d191d4fe6854fe1a63d267fb4` |
