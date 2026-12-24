@@ -53,3 +53,23 @@ commit `eb35c25e05d17dc05fdf42f40ff4cbb3a959c096`), with Wycheproof's `LICENSE` 
 | `aes_cmac_test.json` | `1a2b0738dd0c84190d665a43762002d48186391ab2f3c67e454b3d5e07b3969f` |
 | `hmac_sha256_test.json` | `38f4cae1be5726d0af0c3e8967d4124157c0855736dccc6a7d0b40b8739bf93c` |
 | `hkdf_sha256_test.json` | `8b41311d8d185d482d43a4c7f6cbd1de535ecd0d191d4fe6854fe1a63d267fb4` |
+
+## rfc/keywrap_rfc3394_rfc5649.txt: AES key wrap (step 3)
+
+RFC 3394 §4.1-4.6 (sha256 of the RFC text `faa400c69c22e5f4a911222dc19c17091931a4b8c0658adc7011163e63b253ff`)
+and RFC 5649 §6 (`5555b0a3a22543985d56c2136c8ad3c5c3bf30835638006d56096b84ffb63a91`), written out as
+FileTest blocks.
+
+## wycheproof/v1/: Project Wycheproof, current schema (AEAD, CBC, key wrap; step 3)
+
+Downloaded unchanged from `https://github.com/C2SP/wycheproof` at commit
+`cb2308fa39a7451e03405ef4796d62dc9924d82d`, `testvectors_v1/`, with its `LICENSE` (Apache 2.0):
+
+| File | sha256 |
+|---|---|
+| `aes_gcm_test.json` | `985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7` |
+| `aes_ccm_test.json` | `e713a981df1f261098245f4a1031a34a611df93e0d83f4a6a2c1a13e9ba62d7b` |
+| `chacha20_poly1305_test.json` | `fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d` |
+| `aes_cbc_pkcs5_test.json` | `e45234427e10cf91f27324e52afe8c00906f294dbae061535e2ae13dd300a46a` |
+| `aes_wrap_test.json` | `2fdb3661fd8823d1ec50e03886b24066415018975677dff83d83e77f5a51562d` |
+| `aes_kwp_test.json` | `e89624734deeba8bb937acba5381a5cb137c7050bf8bfd0bd70bd8438170b436` |

@@ -4,6 +4,7 @@
 
 #include "shim.h"
 
+#include <openssl/aes.h>
 #include <openssl/bn.h>
 #include <openssl/cmac.h>
 #include <openssl/crypto.h>
@@ -44,6 +45,70 @@ void awslc_drain(awslc_res *res) {
     snprintf(res->reasonstr[i], AWSLC_REASON_LEN, "%s", r != NULL ? r : "");
   }
 }
+
+// awslc_clear_vector_regs (shim.h, called by AWSLC_END) zeroes every vector register a C call may leave
+// changed. AWS-LC's assembly (ChaCha20, AES, SHA) keeps key material in them and does not clear them on
+// return, and the next signal the thread takes writes every register into its signal frame, on the thread's
+// signal stack, which is Go heap: a copy of the key that no wipe of a buffer reaches (the mechanism of
+// awslc-go#14 review F32, there for memcpy). Only caller-saved state is cleared, so the ABI holds: x86-64 has
+// no callee-saved vector registers; on arm64 the low halves of v8-v15 are callee-saved, so only their high
+// halves are cleared.
+#if defined(__x86_64__)
+__attribute__((noinline, target("avx512f"))) static void clear_zmm(void) {
+  __asm__ volatile(
+      "vpxord %%zmm0, %%zmm0, %%zmm0\n\tvpxord %%zmm1, %%zmm1, %%zmm1\n\tvpxord %%zmm2, %%zmm2, %%zmm2\n\t"
+      "vpxord %%zmm3, %%zmm3, %%zmm3\n\tvpxord %%zmm4, %%zmm4, %%zmm4\n\tvpxord %%zmm5, %%zmm5, %%zmm5\n\t"
+      "vpxord %%zmm6, %%zmm6, %%zmm6\n\tvpxord %%zmm7, %%zmm7, %%zmm7\n\tvpxord %%zmm8, %%zmm8, %%zmm8\n\t"
+      "vpxord %%zmm9, %%zmm9, %%zmm9\n\tvpxord %%zmm10, %%zmm10, %%zmm10\n\tvpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+      "vpxord %%zmm12, %%zmm12, %%zmm12\n\tvpxord %%zmm13, %%zmm13, %%zmm13\n\tvpxord %%zmm14, %%zmm14, %%zmm14\n\t"
+      "vpxord %%zmm15, %%zmm15, %%zmm15\n\tvpxord %%zmm16, %%zmm16, %%zmm16\n\tvpxord %%zmm17, %%zmm17, %%zmm17\n\t"
+      "vpxord %%zmm18, %%zmm18, %%zmm18\n\tvpxord %%zmm19, %%zmm19, %%zmm19\n\tvpxord %%zmm20, %%zmm20, %%zmm20\n\t"
+      "vpxord %%zmm21, %%zmm21, %%zmm21\n\tvpxord %%zmm22, %%zmm22, %%zmm22\n\tvpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+      "vpxord %%zmm24, %%zmm24, %%zmm24\n\tvpxord %%zmm25, %%zmm25, %%zmm25\n\tvpxord %%zmm26, %%zmm26, %%zmm26\n\t"
+      "vpxord %%zmm27, %%zmm27, %%zmm27\n\tvpxord %%zmm28, %%zmm28, %%zmm28\n\tvpxord %%zmm29, %%zmm29, %%zmm29\n\t"
+      "vpxord %%zmm30, %%zmm30, %%zmm30\n\tvpxord %%zmm31, %%zmm31, %%zmm31\n\tvzeroupper\n\t"
+      ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+      "xmm12", "xmm13", "xmm14", "xmm15", "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23",
+      "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31");
+}
+__attribute__((noinline, target("avx"))) static void clear_ymm(void) { __asm__ volatile("vzeroall" ::: "xmm0",
+    "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13",
+    "xmm14", "xmm15"); }
+__attribute__((noinline)) static void clear_xmm(void) {
+  __asm__ volatile(
+      "pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2\n\tpxor %%xmm3, %%xmm3\n\t"
+      "pxor %%xmm4, %%xmm4\n\tpxor %%xmm5, %%xmm5\n\tpxor %%xmm6, %%xmm6\n\tpxor %%xmm7, %%xmm7\n\t"
+      "pxor %%xmm8, %%xmm8\n\tpxor %%xmm9, %%xmm9\n\tpxor %%xmm10, %%xmm10\n\tpxor %%xmm11, %%xmm11\n\t"
+      "pxor %%xmm12, %%xmm12\n\tpxor %%xmm13, %%xmm13\n\tpxor %%xmm14, %%xmm14\n\tpxor %%xmm15, %%xmm15\n\t"
+      ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+      "xmm12", "xmm13", "xmm14", "xmm15");
+}
+void awslc_clear_vector_regs(void) {
+  if (__builtin_cpu_supports("avx512f")) {
+    clear_zmm();
+  } else if (__builtin_cpu_supports("avx")) {
+    clear_ymm();
+  } else {
+    clear_xmm();
+  }
+}
+#elif defined(__aarch64__)
+__attribute__((noinline)) void awslc_clear_vector_regs(void) {
+  __asm__ volatile(
+      "movi v0.16b, #0\n\tmovi v1.16b, #0\n\tmovi v2.16b, #0\n\tmovi v3.16b, #0\n\t"
+      "movi v4.16b, #0\n\tmovi v5.16b, #0\n\tmovi v6.16b, #0\n\tmovi v7.16b, #0\n\t"
+      "mov v8.d[1], xzr\n\tmov v9.d[1], xzr\n\tmov v10.d[1], xzr\n\tmov v11.d[1], xzr\n\t"
+      "mov v12.d[1], xzr\n\tmov v13.d[1], xzr\n\tmov v14.d[1], xzr\n\tmov v15.d[1], xzr\n\t"
+      "movi v16.16b, #0\n\tmovi v17.16b, #0\n\tmovi v18.16b, #0\n\tmovi v19.16b, #0\n\t"
+      "movi v20.16b, #0\n\tmovi v21.16b, #0\n\tmovi v22.16b, #0\n\tmovi v23.16b, #0\n\t"
+      "movi v24.16b, #0\n\tmovi v25.16b, #0\n\tmovi v26.16b, #0\n\tmovi v27.16b, #0\n\t"
+      "movi v28.16b, #0\n\tmovi v29.16b, #0\n\tmovi v30.16b, #0\n\tmovi v31.16b, #0\n\t"
+      ::: "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22",
+      "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory");
+}
+#else
+void awslc_clear_vector_regs(void) {}
+#endif
 
 // ---- Arena ----
 
@@ -703,5 +768,254 @@ awslc_res awslc_kbkdf_ctr_hmac(int md, const uint8_t *secret, size_t secret_len,
   const EVP_MD *m = kdf_md(md);
   int ok = m != NULL && KBKDF_ctr_hmac(out, n, m, secret, secret_len, info, info_len);
   KDF_FINISH(res, ok, out, n);
+  AWSLC_END(res);
+}
+
+// ---- AEAD, Cipher, KeyWrap ----
+
+
+static const uint8_t awslc_zero_key[EVP_MAX_KEY_LENGTH];
+
+// cipher_ctx_wipe overwrites the key schedule in c's cipher_data by keying c again with zeros (the struct
+// that gives the data's size is internal to AWS-LC, so it cannot be cleansed directly), then cleans c up:
+// EVP_CIPHER_CTX_cleanup frees cipher_data and zeroes the public struct, its IV and buffered block included.
+// The error mark keeps a failure here (there is none for an initialised AES ctx) off the caller's queue.
+static void cipher_ctx_wipe(EVP_CIPHER_CTX *c) {
+  if (EVP_CIPHER_CTX_cipher(c) != NULL) {
+    ERR_set_mark();
+    (void)EVP_CipherInit_ex(c, NULL, NULL, awslc_zero_key, NULL, -1);
+    ERR_pop_to_mark();
+  }
+  EVP_CIPHER_CTX_cleanup(c);
+}
+
+void awslc_cipher_ctx_free(EVP_CIPHER_CTX *t) {
+  if (t == NULL) {
+    return;
+  }
+  cipher_ctx_wipe(t);
+  EVP_CIPHER_CTX_free(t);
+  // The re-keying in cipher_ctx_wipe ran AES key-schedule code, which leaves the key in vector registers;
+  // this free is a direct call, not a shim, so AWSLC_END does not clear them (awslc_clear_vector_regs).
+  awslc_clear_vector_regs();
+}
+
+awslc_res awslc_aead_init(EVP_AEAD_CTX *ctx, int id, const uint8_t *key, size_t keylen, size_t taglen) {
+  AWSLC_BEGIN(res);
+  const EVP_AEAD *a = awslc_aead(id);
+  EVP_AEAD_CTX_zero(ctx);
+  res.rc = a != NULL && EVP_AEAD_CTX_init(ctx, a, key, keylen, taglen, NULL) ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+void awslc_aead_cleanup(EVP_AEAD_CTX *ctx) { EVP_AEAD_CTX_cleanup(ctx); }
+
+awslc_res awslc_aead_seal(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t cap, const uint8_t *nonce, size_t nlen,
+                          const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen) {
+  AWSLC_BEGIN(res);
+  size_t n = 0;
+  res.rc = EVP_AEAD_CTX_seal(ctx, out, &n, cap, nonce, nlen, in, inlen, ad, adlen) ? AWSLC_OK : AWSLC_FAIL;
+  res.outlen = n;
+  AWSLC_END(res);
+}
+
+awslc_res awslc_aead_open(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t cap, const uint8_t *nonce, size_t nlen,
+                          const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen) {
+  AWSLC_BEGIN(res);
+  size_t n = 0;
+  // EVP_AEAD_CTX_open zeroes out (all cap bytes) on any failure. Sizes were checked in Go, so a failure is a
+  // ciphertext that does not authenticate.
+  res.rc = EVP_AEAD_CTX_open(ctx, out, &n, cap, nonce, nlen, in, inlen, ad, adlen) ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+  res.outlen = n;
+  AWSLC_END(res);
+}
+
+awslc_res awslc_ccm_new(int id, const uint8_t *key, size_t keylen, EVP_CIPHER_CTX **out) {
+  AWSLC_BEGIN(res);
+  const EVP_CIPHER *c = awslc_cipher(id);
+  EVP_CIPHER_CTX *t = NULL;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  if (c == NULL || EVP_CIPHER_mode(c) != EVP_CIPH_CCM_MODE || keylen != EVP_CIPHER_key_length(c)) {
+    goto out;
+  }
+  t = EVP_CIPHER_CTX_new();
+  if (t == NULL || !EVP_EncryptInit_ex(t, c, NULL, key, NULL)) {
+    goto out;
+  }
+  *out = t;
+  t = NULL;
+  res.rc = AWSLC_OK;
+out:
+  awslc_cipher_ctx_free(t);
+  AWSLC_END(res);
+}
+
+// ccm_setup makes c a copy of template t for one message: direction, nonce length (L = 15 - nlen), tag length
+// (and, when decrypting, the tag to check), the nonce, the message length, and the AAD. The binding always
+// sets both sizes: AWS-LC's own default tag is 14 bytes (F-18).
+static int ccm_setup(EVP_CIPHER_CTX *c, const EVP_CIPHER_CTX *t, int enc, size_t taglen, const uint8_t *tag,
+                     const uint8_t *nonce, size_t nlen, size_t inlen, const uint8_t *ad, size_t adlen) {
+  int l = 0;
+  return EVP_CIPHER_CTX_copy(c, t) && EVP_CipherInit_ex(c, NULL, NULL, NULL, NULL, enc) &&
+         EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_IVLEN, (int)nlen, NULL) &&
+         EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, (int)taglen, (void *)tag) &&
+         EVP_CipherInit_ex(c, NULL, NULL, NULL, nonce, enc) && EVP_CipherUpdate(c, NULL, &l, NULL, (int)inlen) &&
+         (adlen == 0 || EVP_CipherUpdate(c, NULL, &l, ad, (int)adlen));
+}
+
+awslc_res awslc_ccm_seal(const EVP_CIPHER_CTX *t, size_t taglen, const uint8_t *nonce, size_t nlen,
+                         const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen, uint8_t *out) {
+  AWSLC_BEGIN(res);
+  EVP_CIPHER_CTX c;
+  EVP_CIPHER_CTX_init(&c);
+  uint8_t dummy = 0;  // CCM reads a NULL input as "finish", so an empty message passes a dummy pointer
+  int l = 0;
+  res.rc = AWSLC_FAIL;
+  if (!ccm_setup(&c, t, 1, taglen, NULL, nonce, nlen, inlen, ad, adlen) ||
+      !EVP_CipherUpdate(&c, out, &l, inlen > 0 ? in : &dummy, (int)inlen) ||
+      !EVP_CIPHER_CTX_ctrl(&c, EVP_CTRL_AEAD_GET_TAG, (int)taglen, out + inlen)) {
+    OPENSSL_cleanse(out, inlen + taglen);
+    goto out;
+  }
+  res.outlen = inlen + taglen;
+  res.rc = AWSLC_OK;
+out:
+  cipher_ctx_wipe(&c);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_ccm_open(const EVP_CIPHER_CTX *t, size_t taglen, const uint8_t *nonce, size_t nlen,
+                         const uint8_t *in, size_t inlen, const uint8_t *tag, const uint8_t *ad, size_t adlen,
+                         uint8_t *out) {
+  AWSLC_BEGIN(res);
+  EVP_CIPHER_CTX c;
+  EVP_CIPHER_CTX_init(&c);
+  uint8_t dummy = 0;
+  int l = 0;
+  // The payload update decrypts, recomputes the tag and compares it; on a mismatch AWS-LC cleanses out
+  // itself, and the shim does it again for every failure. Sizes were checked in Go, so every failure here
+  // is a ciphertext that does not authenticate.
+  if (!ccm_setup(&c, t, 0, taglen, tag, nonce, nlen, inlen, ad, adlen) ||
+      !EVP_CipherUpdate(&c, inlen > 0 ? out : &dummy, &l, inlen > 0 ? in : &dummy, (int)inlen)) {
+    if (inlen > 0) {
+      OPENSSL_cleanse(out, inlen);
+    }
+    res.rc = AWSLC_VERIFY_FAIL;
+    goto out;
+  }
+  res.outlen = inlen;
+  res.rc = AWSLC_OK;
+out:
+  cipher_ctx_wipe(&c);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_cipher_new(int id, const uint8_t *key, size_t keylen, int nopad, EVP_CIPHER_CTX **enc,
+                           EVP_CIPHER_CTX **dec) {
+  AWSLC_BEGIN(res);
+  const EVP_CIPHER *c = awslc_cipher(id);
+  EVP_CIPHER_CTX *e = NULL, *d = NULL;
+  *enc = NULL;
+  *dec = NULL;
+  res.rc = AWSLC_FAIL;
+  if (c == NULL || keylen != EVP_CIPHER_key_length(c)) {
+    goto out;
+  }
+  int mode = EVP_CIPHER_mode(c);
+  if (mode != EVP_CIPH_CBC_MODE && mode != EVP_CIPH_CTR_MODE) {
+    goto out;
+  }
+  e = EVP_CIPHER_CTX_new();
+  if (e == NULL || !EVP_EncryptInit_ex(e, c, NULL, key, NULL) || !EVP_CIPHER_CTX_set_padding(e, !nopad)) {
+    goto out;
+  }
+  if (mode == EVP_CIPH_CBC_MODE) {
+    d = EVP_CIPHER_CTX_new();
+    if (d == NULL || !EVP_DecryptInit_ex(d, c, NULL, key, NULL) || !EVP_CIPHER_CTX_set_padding(d, !nopad)) {
+      goto out;
+    }
+  }
+  *enc = e;
+  *dec = d;
+  e = d = NULL;
+  res.rc = AWSLC_OK;
+out:
+  awslc_cipher_ctx_free(e);
+  awslc_cipher_ctx_free(d);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_cipher_run(const EVP_CIPHER_CTX *t, int decrypt, const uint8_t *iv, const uint8_t *in,
+                           size_t inlen, uint8_t *out) {
+  AWSLC_BEGIN(res);
+  EVP_CIPHER_CTX c;
+  EVP_CIPHER_CTX_init(&c);
+  int n = 0, m = 0;
+  if (!EVP_CIPHER_CTX_copy(&c, t) || !EVP_CipherInit_ex(&c, NULL, NULL, NULL, iv, -1) ||
+      !EVP_CipherUpdate(&c, out, &n, in, (int)inlen) || !EVP_CipherFinal_ex(&c, out + n, &m)) {
+    if (decrypt) {
+      // Update has already written the decrypted blocks into out; none of them may stay. Lengths were
+      // checked in Go, so the failure is bad padding.
+      OPENSSL_cleanse(out, inlen);
+      res.rc = AWSLC_VERIFY_FAIL;
+    } else {
+      res.rc = AWSLC_FAIL;
+    }
+    goto out;
+  }
+  res.outlen = (size_t)n + (size_t)m;
+  if (decrypt && res.outlen < inlen) {
+    OPENSSL_cleanse(out + res.outlen, inlen - res.outlen);  // the padding Update wrote and Final dropped
+  }
+  res.rc = AWSLC_OK;
+out:
+  cipher_ctx_wipe(&c);
+  AWSLC_END(res);
+}
+
+#define AWSLC_KW_SLOT ((sizeof(AES_KEY) + 15) & ~(size_t)15)
+
+size_t awslc_keywrap_size(void) { return 2 * AWSLC_KW_SLOT; }
+
+awslc_res awslc_keywrap_init(uint8_t *ks, const uint8_t *kek, size_t keklen) {
+  AWSLC_BEGIN(res);
+  AES_KEY *e = (AES_KEY *)ks, *d = (AES_KEY *)(ks + AWSLC_KW_SLOT);
+  unsigned bits = (unsigned)(keklen * 8);
+  int ok = (keklen == 16 || keklen == 24 || keklen == 32) && AES_set_encrypt_key(kek, bits, e) == 0 &&
+           AES_set_decrypt_key(kek, bits, d) == 0;
+  if (!ok) {
+    OPENSSL_cleanse(ks, awslc_keywrap_size());
+  }
+  res.rc = ok ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+awslc_res awslc_keywrap_run(const uint8_t *ks, int padded, int wrap, const uint8_t *in, size_t inlen, uint8_t *out,
+                            size_t cap) {
+  AWSLC_BEGIN(res);
+  const AES_KEY *e = (const AES_KEY *)ks, *d = (const AES_KEY *)(ks + AWSLC_KW_SLOT);
+  size_t n = 0;
+  int ok;
+  if (!padded) {
+    int r = wrap ? AES_wrap_key(e, NULL, out, in, inlen) : AES_unwrap_key(d, NULL, out, in, inlen);
+    ok = r > 0;
+    n = ok ? (size_t)r : 0;
+  } else {
+    ok = wrap ? AES_wrap_key_padded(e, out, &n, cap, in, inlen) : AES_unwrap_key_padded(d, out, &n, cap, in, inlen);
+  }
+  if (!ok || n > cap) {
+    // An unwrap writes the candidate key before it checks the integrity value: wipe it. Sizes were checked
+    // in Go, so a failed unwrap is input that does not authenticate.
+    OPENSSL_cleanse(out, cap);
+    res.rc = wrap ? AWSLC_FAIL : AWSLC_VERIFY_FAIL;
+    goto out;
+  }
+  if (n < cap) {
+    OPENSSL_cleanse(out + n, cap - n);
+  }
+  res.outlen = n;
+  res.rc = AWSLC_OK;
+out:
   AWSLC_END(res);
 }

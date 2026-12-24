@@ -2,6 +2,8 @@
 
 package awslc
 
+import "strconv"
+
 // This file mirrors the cgo API for a build without cgo (CGO_ENABLED=0): the package compiles, every
 // operation returns ErrUnavailable, and what needs no library (Zero, names, Context bookkeeping) works.
 // make api-parity fails when this file and the cgo files export different APIs.
@@ -164,3 +166,121 @@ func (c *Context) SSKDFHMAC(digest DigestName, secret, info, salt []byte, n int)
 func (c *Context) KBKDF(digest DigestName, secret, info []byte, n int) ([]byte, error) {
 	return c.kdfUnavailable()
 }
+
+// AEADOption overrides an AEAD's default nonce or tag size.
+type AEADOption func(*aeadConfig)
+
+type aeadConfig struct{ nonce, tag int }
+
+// WithIVSize sets the nonce length in bytes.
+func WithIVSize(n int) AEADOption { return func(c *aeadConfig) { c.nonce = n } }
+
+// WithTagSize sets the tag length in bytes.
+func WithTagSize(n int) AEADOption { return func(c *aeadConfig) { c.tag = n } }
+
+// AEAD is unavailable in a build without cgo.
+type AEAD struct{}
+
+// NewAEAD returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) NewAEAD(name CipherName, key []byte, opts ...AEADOption) (*AEAD, error) {
+	return nil, c.open(func() error { return ErrUnavailable })
+}
+
+// NonceSize returns 0.
+func (a *AEAD) NonceSize() int { return 0 }
+
+// Overhead returns 0.
+func (a *AEAD) Overhead() int { return 0 }
+
+// Name returns 0.
+func (a *AEAD) Name() CipherName { return 0 }
+
+// Seal panics with ErrUnavailable.
+func (a *AEAD) Seal(dst, nonce, plaintext, aad []byte) []byte { panic(ErrUnavailable) }
+
+// SealErr returns ErrUnavailable.
+func (a *AEAD) SealErr(dst, nonce, plaintext, aad []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// Open returns ErrUnavailable.
+func (a *AEAD) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// Close returns nil.
+func (a *AEAD) Close() error { return nil }
+
+// PaddingScheme is the padding of a block cipher mode (CBC).
+type PaddingScheme int
+
+const (
+	// PaddingPKCS7 is PKCS#7 padding, the default.
+	PaddingPKCS7 PaddingScheme = iota
+	// PaddingNone adds nothing.
+	PaddingNone
+)
+
+func (p PaddingScheme) String() string {
+	switch p {
+	case PaddingPKCS7:
+		return "PKCS#7"
+	case PaddingNone:
+		return "none"
+	default:
+		return "PaddingScheme(" + strconv.Itoa(int(p)) + ")"
+	}
+}
+
+// CipherOption configures NewCipher.
+type CipherOption func(*cipherConfig)
+
+type cipherConfig struct{ padding PaddingScheme }
+
+// WithPadding sets the padding of a CBC cipher.
+func WithPadding(p PaddingScheme) CipherOption { return func(c *cipherConfig) { c.padding = p } }
+
+// Cipher is unavailable in a build without cgo.
+type Cipher struct{}
+
+// NewCipher returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) NewCipher(name CipherName, key []byte, opts ...CipherOption) (*Cipher, error) {
+	return nil, c.open(func() error { return ErrUnavailable })
+}
+
+// IVSize returns 0.
+func (x *Cipher) IVSize() int { return 0 }
+
+// BlockSize returns 0.
+func (x *Cipher) BlockSize() int { return 0 }
+
+// Name returns 0.
+func (x *Cipher) Name() CipherName { return 0 }
+
+// Padding returns 0.
+func (x *Cipher) Padding() PaddingScheme { return 0 }
+
+// Encrypt returns ErrUnavailable.
+func (x *Cipher) Encrypt(dst, iv, plaintext []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// Decrypt returns ErrUnavailable.
+func (x *Cipher) Decrypt(dst, iv, ciphertext []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// Close returns nil.
+func (x *Cipher) Close() error { return nil }
+
+// KeyWrap is unavailable in a build without cgo.
+type KeyWrap struct{}
+
+// NewKeyWrap returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) NewKeyWrap(kek []byte, padded bool) (*KeyWrap, error) {
+	return nil, c.open(func() error { return ErrUnavailable })
+}
+
+// Name returns 0.
+func (w *KeyWrap) Name() CipherName { return 0 }
+
+// Wrap returns ErrUnavailable.
+func (w *KeyWrap) Wrap(key []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// Unwrap returns ErrUnavailable.
+func (w *KeyWrap) Unwrap(wrapped []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// Close returns nil.
+func (w *KeyWrap) Close() error { return nil }

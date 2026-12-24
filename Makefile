@@ -81,7 +81,13 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestDigestKAT TestSHA3KAT TestSHAKEKAT TestSumDoesNotChangeState TestXOFNotEmpty \
 	TestHMACKAT TestCMACKAT TestHKDFKAT TestPBKDF2KAT TestScryptKAT TestSSKDFKAT TestKBKDFKAT TestKDFCostBounds \
 	TestMACResetKeepsKey TestKDFSecretsCrossInOneCall TestKDFRunsOnCallingThread \
-	TestResidueHKDFSecret TestResiduePBKDF2Password TestResidueScryptPassword TestResidueMACKeyAfterClose
+	TestResidueHKDFSecret TestResiduePBKDF2Password TestResidueScryptPassword TestResidueMACKeyAfterClose \
+	TestWycheproofAESGCM TestWycheproofChaCha20Poly1305 TestWycheproofAESCCM TestWycheproofAESCBCPKCS5 \
+	TestKeyWrapRFC3394 TestKeyWrapRFC5649 TestOpenWritesIntoDst TestOracleErrorsAreBare TestLengthOverMaxInt32Rejected \
+	TestAEADCloseIsSafeAgainstInFlightOperations TestCipherCloseIsSafeAgainstInFlightOperations \
+	TestKeyWrapCloseIsSafeAgainstInFlightOperations TestAEADConcurrentSealOpen TestAEADCtxInSecureBuffer \
+	TestResidueAEADOpen TestResidueCipherDecrypt TestResidueAEADKeyAfterClose TestResidueCipherKeyAfterClose \
+	TestResidueKeyWrapKeyAfterClose
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \

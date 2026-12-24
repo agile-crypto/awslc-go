@@ -42,7 +42,7 @@ func TestClosedContextReturnsErrClosed(t *testing.T) {
 			for j := 1; j < mt.NumIn(); j++ {
 				in = append(in, reflect.Zero(mt.In(j)))
 			}
-			out := m.Func.Call(in)
+			out := callMethod(m.Func, in, mt.IsVariadic())
 			last := out[len(out)-1]
 			errV, ok := last.Interface().(error)
 			if !ok || !errors.Is(errV, ErrClosed) {
@@ -61,6 +61,15 @@ func TestClosedContextReturnsErrClosed(t *testing.T) {
 	if p, err := Default.Policy(); err != nil || p != General {
 		t.Errorf("Default after Close: Policy() = %v, %v; want General, nil", p, err)
 	}
+}
+
+// callMethod calls f with in; for a variadic method the last value of in is the zero slice, passed as the
+// variadic argument itself (reflect.Value.Call takes variadic arguments one by one).
+func callMethod(f reflect.Value, in []reflect.Value, variadic bool) []reflect.Value {
+	if variadic {
+		return f.CallSlice(in)
+	}
+	return f.Call(in)
 }
 
 // TestNewContextRefusesUnknownPolicy checks that a policy value outside the enum is an error in every build.

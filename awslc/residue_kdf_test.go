@@ -69,7 +69,12 @@ func residueProbeKeyTail(t *testing.T, n int) (*residue.Probe, []byte) {
 	if _, err := rand.Read(key[:16]); err != nil {
 		t.Fatal(err)
 	}
-	copy(key[16:], plain[32:])
+	// A byte at a time, as Probe.Plain does: Go's copy moves 16 bytes through a vector register, which an
+	// async preemption signal then saves on the signal stack, a copy of the key the scan finds that the
+	// binding never made (seen at about 1 run in 100 before this loop).
+	for i := 16; i < n; i++ {
+		key[i] = plain[32+i-16]
+	}
 	Zero(plain)
 	return p, key
 }
