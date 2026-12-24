@@ -8,6 +8,7 @@ import (
 	"crypto/cipher"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
 	"sync"
@@ -495,5 +496,52 @@ func TestAEADRejectsBadParams(t *testing.T) {
 	ctx.Close()
 	if a, err := ctx.NewAEAD(AES128GCM, make([]byte, 16)); a != nil || !errors.Is(err, ErrClosed) {
 		t.Errorf("NewAEAD on a closed Context = %v, %v", a, err)
+	}
+}
+
+// TestCCMModeLimit checks R8's "or the mode's limit" for AES-CCM: a nonce of n bytes leaves L = 15 - n bytes
+// for the message length (NIST SP 800-38C §A.1, RFC 3610), so a payload is shorter than 2^(8·L) bytes. For
+// every CCM key size, a payload at the limit is sealed and opened, and one byte over it is refused in Go,
+// before any cgo call: Seal with an error, Open with exactly ErrVerification (no ciphertext that long can
+// have come from Seal). The 13-byte nonce gives the limit 65535 and the 12-byte nonce 16 MiB - 1; from 11
+// bytes on, the limit is 4 GiB or more and cLen's MaxInt32 bound is the lower one.
+func TestCCMModeLimit(t *testing.T) {
+	for _, name := range []CipherName{AES128CCM, AES192CCM, AES256CCM} {
+		keyLen, _, _ := aeadKeyLen(name)
+		for _, nlen := range []int{13, 12} {
+			limit := 1<<(8*(15-nlen)) - 1
+			t.Run(fmt.Sprintf("%v/nonce%d", name, nlen), func(t *testing.T) {
+				a, err := Default.NewAEAD(name, make([]byte, keyLen), WithIVSize(nlen))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer a.Close()
+				nonce := make([]byte, nlen)
+				// At the limit: taken, both ways.
+				pt := make([]byte, limit)
+				ct, err := a.SealErr(nil, nonce, pt, nil)
+				if err != nil {
+					t.Fatalf("Seal of %d bytes (the limit): %v", limit, err)
+				}
+				if back, err := a.Open(nil, nonce, ct, nil); err != nil || len(back) != limit {
+					t.Fatalf("Open of %d bytes (the limit): %d bytes, %v", limit, len(back), err)
+				}
+				// One over: refused in Go.
+				over := make([]byte, limit+1)
+				before := runtime.NumCgoCall()
+				out, err := a.SealErr(nil, nonce, over, nil)
+				if calls := runtime.NumCgoCall() - before; err == nil || out != nil || calls != 0 {
+					t.Errorf("Seal of %d bytes (over the limit) = %d bytes, %v, %d cgo calls; want an error and 0 calls",
+						limit+1, len(out), err, calls)
+				}
+				body := make([]byte, limit+1+a.Overhead())
+				before = runtime.NumCgoCall()
+				out, err = a.Open(nil, nonce, body, nil)
+				if calls := runtime.NumCgoCall() - before; err != ErrVerification || out != nil || calls != 0 {
+					t.Errorf("Open of a %d-byte body (over the limit) = %d bytes, %v, %d cgo calls; want exactly ErrVerification and 0 calls",
+						limit+1, len(out), err, calls)
+				}
+			})
+		}
 	}
 }

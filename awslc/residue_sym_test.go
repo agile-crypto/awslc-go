@@ -3,6 +3,7 @@
 package awslc
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/agile-crypto/awslc-go/internal/residue"
@@ -160,5 +161,44 @@ func TestResidueKeyWrapKeyAfterClose(t *testing.T) {
 			}
 			residueCheck(t, p, "key wrap KEK after Close", kek, wr, back)
 		})
+	}
+}
+
+// TestResidueKeyWrapPayload checks R4 for the key being wrapped, not the KEK: after Wrap, Unwrap and Close,
+// and the caller's wipe of the payload, the wrapped form and the unwrapped copy, no copy of the payload is
+// left. For RFC 5649 (KWP), AWS-LC's AES_wrap_key_padded copies a payload of more than 8 bytes into an
+// OPENSSL_malloc'd buffer and frees it without a wipe of its own (crypto/fipsmodule/aes/key_wrap.c), so this
+// fails unless the shim keeps the payload out of AWS-LC's allocations. The payload sizes cover a single
+// block (8 bytes, no allocation), a partial last block, whole blocks and a private-key-sized input.
+func TestResidueKeyWrapPayload(t *testing.T) {
+	for _, padded := range []bool{false, true} {
+		for _, n := range []int{40, 45, 64, 256, 1219} {
+			if !padded && n%8 != 0 {
+				continue
+			}
+			mode := map[bool]string{false: "KW", true: "KWP"}[padded]
+			t.Run(fmt.Sprintf("%s/%d", mode, n), func(t *testing.T) {
+				if !residue.RunInChild(t) {
+					return
+				}
+				p, payload := residueProbe(t, n)
+				w, err := Default.NewKeyWrap(make([]byte, 32), padded)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wr, err := w.Wrap(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				back, err := w.Unwrap(wr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				residueCheck(t, p, mode+" payload after Wrap, Unwrap and Close", payload, wr, back)
+			})
+		}
 	}
 }

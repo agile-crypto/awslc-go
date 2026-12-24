@@ -991,6 +991,37 @@ awslc_res awslc_keywrap_init(uint8_t *ks, const uint8_t *kek, size_t keklen) {
   AWSLC_END(res);
 }
 
+// kwp_wrap is RFC 5649 §4.1 wrap with the padding done here, in out, instead of by AES_wrap_key_padded. For an
+// input of more than 8 bytes, AES_wrap_key_padded copies it into a buffer of its own from OPENSSL_malloc and
+// frees that with OPENSSL_free, which wipes only under AWS-LC's default allocator (crypto/fipsmodule/aes/
+// key_wrap.c, crypto/mem.c): the payload, a key, would stay in freed memory under any other. Here the padded
+// payload is built at out + 8, the caller's Go buffer of padded_len + 8 bytes, and AES_wrap_key runs on it in
+// place (it moves its input with memmove first, key_wrap.c), so no copy of the payload is left that the shim
+// does not own. Inputs of 1 to 8 bytes, which AES_wrap_key_padded encrypts as one block on its stack, and
+// therefore without an allocation, go to it unchanged. Returns 1 and sets *outlen on success.
+static int kwp_wrap(const AES_KEY *key, uint8_t *out, size_t cap, size_t *outlen, const uint8_t *in,
+                    size_t inlen) {
+  if (inlen <= 8) {
+    return AES_wrap_key_padded(key, out, outlen, cap, in, inlen);
+  }
+  // Go checked 8 < inlen <= MaxInt32 - 16 and cap == padded_len + 8.
+  const size_t padded_len = (inlen + 7) & ~(size_t)7;
+  if (inlen > 0xffffffffu || cap != padded_len + 8) {
+    return 0;
+  }
+  // The alternative initial value: 0xA65959A6, then the payload length as 32 bits big-endian (RFC 5649 §3).
+  const uint8_t aiv[8] = {0xa6, 0x59, 0x59, 0xa6, (uint8_t)(inlen >> 24), (uint8_t)(inlen >> 16),
+                          (uint8_t)(inlen >> 8), (uint8_t)inlen};
+  memset(out + 8 + padded_len - 8, 0, 8);  // the zero padding (at least the last block's tail)
+  memcpy(out + 8, in, inlen);
+  int n = AES_wrap_key(key, aiv, out, out + 8, padded_len);
+  if (n < 0) {
+    return 0;
+  }
+  *outlen = (size_t)n;
+  return 1;
+}
+
 awslc_res awslc_keywrap_run(const uint8_t *ks, int padded, int wrap, const uint8_t *in, size_t inlen, uint8_t *out,
                             size_t cap) {
   AWSLC_BEGIN(res);
@@ -1002,7 +1033,7 @@ awslc_res awslc_keywrap_run(const uint8_t *ks, int padded, int wrap, const uint8
     ok = r > 0;
     n = ok ? (size_t)r : 0;
   } else {
-    ok = wrap ? AES_wrap_key_padded(e, out, &n, cap, in, inlen) : AES_unwrap_key_padded(d, out, &n, cap, in, inlen);
+    ok = wrap ? kwp_wrap(e, out, cap, &n, in, inlen) : AES_unwrap_key_padded(d, out, &n, cap, in, inlen);
   }
   if (!ok || n > cap) {
     // An unwrap writes the candidate key before it checks the integrity value: wipe it. Sizes were checked

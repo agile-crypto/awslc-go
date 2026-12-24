@@ -167,3 +167,35 @@ func TestKeyWrapCloseIsSafeAgainstInFlightOperations(t *testing.T) {
 		})
 	}
 }
+
+// TestKeyWrapPaddedMatchesAWSLC checks that KWP's Wrap, which pads in the shim and runs RFC 3394 wrap on the
+// caller's buffer (so that AWS-LC allocates no copy of the payload), gives exactly what AWS-LC's own
+// AES_wrap_key_padded gives, for every payload length from 1 to 300 bytes: every padding length, the
+// one-block case (1 to 8 bytes) and the block boundaries. The RFC 5649 and Wycheproof KATs check a few
+// lengths against independent values; this checks every length against the library's own RFC 5649 wrap,
+// and that each wrap unwraps back.
+func TestKeyWrapPaddedMatchesAWSLC(t *testing.T) {
+	kek := bytes.Repeat([]byte{0x3c}, 32)
+	w, err := Default.NewKeyWrap(kek, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for n := 1; n <= 300; n++ {
+		in := make([]byte, n)
+		for i := range in {
+			in[i] = byte(i*7 + n)
+		}
+		want := testKWPWrapAWSLC(kek, in)
+		if want == nil {
+			t.Fatalf("n %d: AES_wrap_key_padded failed", n)
+		}
+		got, err := w.Wrap(in)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("n %d: Wrap = %x, %v\nwant %x (AES_wrap_key_padded)", n, got, err, want)
+		}
+		if back, err := w.Unwrap(got); err != nil || !bytes.Equal(back, in) {
+			t.Fatalf("n %d: Unwrap(Wrap) = %x, %v; want %x", n, back, err, in)
+		}
+	}
+}

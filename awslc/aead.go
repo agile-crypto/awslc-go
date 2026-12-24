@@ -153,6 +153,16 @@ func aeadKeyLen(name CipherName) (keyLen int, ccm, ok bool) {
 	return 0, false, false
 }
 
+// ccmMaxPayload is the longest payload AES-CCM takes with a nonce of nonceLen bytes: the length field is
+// L = 15 - nonceLen bytes (NIST SP 800-38C §A.1, RFC 3610 §2), so a payload is below 2^(8·L). nonceLen is 7
+// to 13 (validateAEADSizes); from L = 4 on, the limit is above maxCInt, which cLen already enforces.
+func ccmMaxPayload(nonceLen int) int {
+	if l := 15 - nonceLen; l < 4 {
+		return 1<<(8*l) - 1
+	}
+	return maxCInt
+}
+
 // validateAEADSizes refuses nonce and tag lengths the standards do not allow, at construction, in Go (R13):
 // CCM's nonce 7 to 13 bytes and tag an even 4 to 16 (SP 800-38C); GCM's nonce at least 1 byte and tag 12 to
 // 16; ChaCha20-Poly1305's nonce exactly 12 and tag 12 to 16. As ossl-go's validateAEADSizes.
@@ -232,6 +242,10 @@ func (a *AEAD) SealErr(dst, nonce, plaintext, aad []byte) ([]byte, error) {
 	if err := cLen(len(aad), 0); err != nil {
 		return nil, fmt.Errorf("awslc: %v additional data: %w", a.name, err)
 	}
+	if a.ccm && len(plaintext) > ccmMaxPayload(a.nonce) {
+		return nil, fmt.Errorf("awslc: %v plaintext of %d bytes is over %d, the most a %d-byte nonce allows (NIST SP 800-38C)",
+			a.name, len(plaintext), ccmMaxPayload(a.nonce), a.nonce)
+	}
 	ret, out := sliceForAppend(dst, len(plaintext)+a.tag)
 	if inexactOverlap(out, plaintext) {
 		return nil, fmt.Errorf("awslc: %v: dst overlaps plaintext other than in place", a.name)
@@ -282,6 +296,11 @@ func (a *AEAD) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) {
 		return nil, ErrVerification
 	}
 	n := len(ciphertext) - a.tag
+	if a.ccm && n > ccmMaxPayload(a.nonce) {
+		// No Seal under this nonce size makes a body that long, so it cannot authenticate: the oracle-tier
+		// error, as for a ciphertext shorter than the tag.
+		return nil, ErrVerification
+	}
 	ret, out := sliceForAppend(dst, n)
 	if inexactOverlap(out, ciphertext) {
 		return nil, fmt.Errorf("awslc: %v: dst overlaps ciphertext other than in place", a.name)
