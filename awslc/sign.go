@@ -10,6 +10,7 @@ import "C"
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 )
@@ -123,6 +124,12 @@ func (k *Key) defaultDigest() DigestName {
 	}
 }
 
+// maxPSSSaltLen is the largest RSA-PSS salt the key allows with digest d: emLen - hLen - 2, where emLen is
+// the byte length of a (bits-1)-bit encoded message (RFC 8017 section 9.1.1).
+func (k *Key) maxPSSSaltLen(d DigestName) int {
+	return (k.bits-1+7)/8 - signDigests[d] - 2
+}
+
 // ecCoord is the byte length of r and s in a P1363 signature for the key's curve.
 func (k *Key) ecCoord() int { return (k.bits + 7) / 8 }
 
@@ -158,6 +165,12 @@ func checkSignOptions(alg KeyAlgorithm, o *SignOptions) error {
 	}
 	if o.PSSSaltLen < 0 && o.PSSSaltLen != PSSSaltLengthMax {
 		return fmt.Errorf("awslc: SignOptions.PSSSaltLen must be PSSSaltLengthHash, PSSSaltLengthMax or a positive byte count, got %d", o.PSSSaltLen)
+	}
+	// A salt length becomes a C int (R8): a larger value would wrap, to another salt length or to one of
+	// AWS-LC's negative sentinels (RSA_PSS_SALTLEN_AUTO accepts any salt on Verify). signOpts then bounds it
+	// by the key's own maximum.
+	if o.PSSSaltLen > math.MaxInt32 {
+		return fmt.Errorf("awslc: SignOptions.PSSSaltLen %d is larger than any RSA key allows", o.PSSSaltLen)
 	}
 	if o.MGF1Hash != 0 {
 		if _, ok := signDigests[o.MGF1Hash]; !ok || !(rsa && o.Padding == RSAPSS) {
@@ -201,6 +214,10 @@ func (k *Key) signOpts(opts *SignOptions, pin *runtime.Pinner) (SignOptions, C.a
 		}
 		switch {
 		case o.PSSSaltLen > 0:
+			if max := k.maxPSSSaltLen(o.Digest); int(o.PSSSaltLen) > max {
+				return o, C.awslc_sign_opts{}, fmt.Errorf("awslc: SignOptions.PSSSaltLen %d is larger than the %d bytes a %d-bit key allows with %v",
+					o.PSSSaltLen, max, k.bits, o.Digest)
+			}
 			c.saltlen = C.int(o.PSSSaltLen)
 		case o.PSSSaltLen == PSSSaltLengthMax:
 			c.saltlen = C.RSA_PSS_SALTLEN_AUTO

@@ -12,7 +12,8 @@
 //
 // A shim of class `service` also reads the FIPS service indicator immediately before and after its one
 // service call (AWSLC_SERVICE) and sets `approved` from the two reads; a `passthrough` shim reads no
-// indicator and leaves `approved` 0. Key generation is the only service shim so far; parse, marshal, export
+// indicator and leaves `approved` 0. Key generation and the sign and verify shims (awslc_sign,
+// awslc_verify, awslc_sign_digest, awslc_verify_digest) are service shims; parse, marshal, export
 // and introspection are passthrough. The class table and the strict gate come with E1-5.
 //
 // Inputs are (pointer, length) pairs over Go memory that holds no Go pointers; outputs are caller-sized Go

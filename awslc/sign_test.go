@@ -572,3 +572,65 @@ func TestKeyCloseDuringSign(t *testing.T) {
 	}
 	t.Logf("%d rounds: %d signatures, %d ErrClosed", rounds, signed, closed)
 }
+
+// TestPSSSaltLenBounds checks that an RSA-PSS salt length larger than the key allows is refused in Go,
+// before any cgo call, by Sign, Verify, SignDigest and VerifyDigest (R8, R13). A value above math.MaxInt32
+// would otherwise wrap when it becomes a C int: 2^32+20 to 20, 2^32-1 to RSA_PSS_SALTLEN_DIGEST and 2^32-2 to
+// RSA_PSS_SALTLEN_AUTO, which accepts any salt on Verify. The largest salt an RSA-2048 key allows with
+// SHA2-256 (256-32-2 = 222 bytes) signs, and the standard library verifies it as such.
+func TestPSSSaltLenBounds(t *testing.T) {
+	k := genKey(t, RSA)
+	pub := stdPublic(t, k).(*rsa.PublicKey)
+	msg := []byte("pss salt bounds")
+	h := sha256.Sum256(msg)
+	good, err := k.Sign(msg, &SignOptions{PSSSaltLen: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const maxSalt = 256 - 32 - 2
+	var huge []PSSSaltLength
+	for _, v := range []int64{1 << 31, 1<<32 - 2, 1<<32 - 1, 1 << 32, 1<<32 + 20, 1<<32 + 32, math.MaxInt64} {
+		if int64(int(v)) == v { // 64-bit int only
+			huge = append(huge, PSSSaltLength(v))
+		}
+	}
+	for _, salt := range append(huge, maxSalt+1, math.MaxInt32) {
+		o := &SignOptions{PSSSaltLen: salt}
+		before := runtime.NumCgoCall()
+		if _, err := k.Sign(msg, o); err == nil {
+			t.Errorf("Sign(PSSSaltLen %d) succeeded", salt)
+		}
+		if err := k.Verify(msg, good, o); err == nil || errors.Is(err, ErrVerification) {
+			t.Errorf("Verify(PSSSaltLen %d) = %v, want an option error", salt, err)
+		}
+		if _, err := k.SignDigest(h[:], o); err == nil {
+			t.Errorf("SignDigest(PSSSaltLen %d) succeeded", salt)
+		}
+		if err := k.VerifyDigest(h[:], good, o); err == nil || errors.Is(err, ErrVerification) {
+			t.Errorf("VerifyDigest(PSSSaltLen %d) = %v, want an option error", salt, err)
+		}
+		if n := runtime.NumCgoCall() - before; n != 0 {
+			t.Errorf("PSSSaltLen %d: %d cgo calls before the option was refused; want 0", salt, n)
+		}
+	}
+	sig, err := k.Sign(msg, &SignOptions{PSSSaltLen: maxSalt})
+	if err != nil {
+		t.Fatalf("Sign(PSSSaltLen %d): %v", maxSalt, err)
+	}
+	if err := rsa.VerifyPSS(pub, crypto.SHA256, h[:], sig, &rsa.PSSOptions{SaltLength: maxSalt}); err != nil {
+		t.Errorf("PSSSaltLen %d: crypto/rsa: %v", maxSalt, err)
+	}
+	if err := k.Verify(msg, sig, &SignOptions{PSSSaltLen: maxSalt}); err != nil {
+		t.Errorf("Verify(PSSSaltLen %d) of its own signature: %v", maxSalt, err)
+	}
+	if err := k.Verify(msg, good, &SignOptions{PSSSaltLen: maxSalt}); !errors.Is(err, ErrVerification) {
+		t.Errorf("a 20-byte-salt signature verified under PSSSaltLen %d: %v", maxSalt, err)
+	}
+	// SHA2-512 leaves less room: 256-64-2 = 190 bytes.
+	if _, err := k.Sign(msg, &SignOptions{Digest: SHA512, PSSSaltLen: 191}); err == nil {
+		t.Error("Sign(SHA2-512, PSSSaltLen 191) on RSA-2048 succeeded")
+	}
+	if _, err := k.Sign(msg, &SignOptions{Digest: SHA512, PSSSaltLen: 190}); err != nil {
+		t.Errorf("Sign(SHA2-512, PSSSaltLen 190): %v", err)
+	}
+}

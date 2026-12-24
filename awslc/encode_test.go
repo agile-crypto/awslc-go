@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -489,5 +490,117 @@ func TestMLDSAPKCS8Forms(t *testing.T) {
 				t.Error("ParsePKCS8PrivateKey accepted a seed that does not match the expanded key")
 			}
 		})
+	}
+}
+
+// TestParseRawRejectsWrongLength checks that a raw key of the wrong length is refused in Go, before any cgo
+// call (R13): every length but the key type's own (and, for an ML-DSA private key, its 32-byte seed).
+func TestParseRawRejectsWrongLength(t *testing.T) {
+	for _, alg := range []KeyAlgorithm{Ed25519, MLDSA44, MLDSA65, MLDSA87} {
+		for _, c := range []struct {
+			what  string
+			n     int
+			parse func(KeyAlgorithm, []byte) (*Key, error)
+		}{
+			{"private, 31 bytes", 31, Default.ParseRawPrivateKey},
+			{"private, 33 bytes", 33, Default.ParseRawPrivateKey},
+			{"private, one byte short", rawPrivateLen[alg] - 1, Default.ParseRawPrivateKey},
+			{"private, one byte long", rawPrivateLen[alg] + 1, Default.ParseRawPrivateKey},
+			{"public, 31 bytes", 31, Default.ParseRawPublicKey},
+			{"public, one byte short", rawPublicLen[alg] - 1, Default.ParseRawPublicKey},
+			{"public, one byte long", rawPublicLen[alg] + 1, Default.ParseRawPublicKey},
+		} {
+			raw := make([]byte, c.n)
+			before := runtime.NumCgoCall()
+			k, err := c.parse(alg, raw)
+			calls := runtime.NumCgoCall() - before
+			if err == nil {
+				k.Close()
+				t.Errorf("%v %s: accepted", alg, c.what)
+				continue
+			}
+			if calls != 0 {
+				t.Errorf("%v %s: %d cgo calls before refusing (%v); want 0", alg, c.what, calls, err)
+			}
+		}
+	}
+}
+
+// TestParsePEMRejectsMultipleBlocks checks that each PEM parser refuses text with a second PEM block after
+// the first, whatever the second block's label, and that one block alone parses.
+func TestParsePEMRejectsMultipleBlocks(t *testing.T) {
+	ed, err := Default.GenerateKey(Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ed.Close()
+	ec, err := Default.GenerateKey(EC, WithGroup(P256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ec.Close()
+	p8, _ := ed.MarshalPKCS8PEM()
+	s1, _ := ec.MarshalSEC1PEM()
+	spki, _ := ed.MarshalSPKIPEM()
+	for _, c := range []struct {
+		name  string
+		block []byte
+		parse func([]byte) (*Key, error)
+	}{
+		{"ParsePKCS8PrivateKeyPEM", p8, Default.ParsePKCS8PrivateKeyPEM},
+		{"ParseSEC1PrivateKeyPEM", s1, Default.ParseSEC1PrivateKeyPEM},
+		{"ParseSPKIPublicKeyPEM", spki, Default.ParseSPKIPublicKeyPEM},
+	} {
+		k, err := c.parse(c.block)
+		if err != nil {
+			t.Fatalf("%s(one block) = %v", c.name, err)
+		}
+		k.Close()
+		for _, second := range [][]byte{c.block, p8, spki} {
+			text := append(append(bytes.Clone(c.block), "\n"...), second...)
+			if k, err := c.parse(text); err == nil {
+				k.Close()
+				t.Errorf("%s accepted two PEM blocks", c.name)
+			}
+		}
+	}
+}
+
+// TestParsePEMRejectsMalformed checks that the PEM parsers refuse a wrong label, headers, bad base64, a
+// missing or mismatched END line and text with no block, and accept PEM with CRLF line ends, tabs or spaces
+// in the base64 and text around the block.
+func TestParsePEMRejectsMalformed(t *testing.T) {
+	ed, err := Default.GenerateKey(Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ed.Close()
+	good, _ := ed.MarshalPKCS8PEM()
+	lines := strings.Split(strings.TrimSpace(string(good)), "\n")
+	body := strings.Join(lines[1:len(lines)-1], "\n")
+	for _, c := range []struct {
+		name string
+		text string
+		ok   bool
+	}{
+		{"as marshalled", string(good), true},
+		{"CRLF", strings.ReplaceAll(string(good), "\n", "\r\n"), true},
+		{"text around", "a key:\n" + string(good) + "end\n", true},
+		{"spaces in base64", "-----BEGIN PRIVATE KEY-----\n" + body[:10] + " \t" + body[10:] + "\n-----END PRIVATE KEY-----\n", true},
+		{"wrong label", "-----BEGIN EC PRIVATE KEY-----\n" + body + "\n-----END EC PRIVATE KEY-----\n", false},
+		{"headers", "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n" + body + "\n-----END PRIVATE KEY-----\n", false},
+		{"bad base64", "-----BEGIN PRIVATE KEY-----\n" + body + "!\n-----END PRIVATE KEY-----\n", false},
+		{"no END", "-----BEGIN PRIVATE KEY-----\n" + body + "\n", false},
+		{"other END", "-----BEGIN PRIVATE KEY-----\n" + body + "\n-----END PUBLIC KEY-----\n", false},
+		{"no block", body, false},
+		{"empty", "", false},
+	} {
+		k, err := Default.ParsePKCS8PrivateKeyPEM([]byte(c.text))
+		if err == nil {
+			k.Close()
+		}
+		if (err == nil) != c.ok {
+			t.Errorf("%s: ParsePKCS8PrivateKeyPEM = %v, want ok %v", c.name, err, c.ok)
+		}
 	}
 }
