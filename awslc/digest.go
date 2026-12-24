@@ -27,9 +27,11 @@ const maxXOFLen = 64 << 20
 //
 // A Hash is not for concurrent use, but Close is safe against a method running on another goroutine: it
 // waits for it, and that method or the next one returns ErrClosed. Call Close when finished; a Hash dropped
-// without Close is freed by a cleanup (D-3). After Close, every method with an error channel (Write, Sum
-// through Err, SumXOF, Reset, Err) reports ErrClosed; Size, BlockSize, Name and IsXOF have none, touch no C
-// object and keep answering what the Hash was built with, as ossl-go's do.
+// without Close is freed by a cleanup (D-3). After Close, Write and SumXOF return ErrClosed, and Sum and
+// Reset latch ErrClosed for Err. Err itself reports only what was latched: right after Close, before Sum or
+// Reset ran, it is still the error from before Close (nil if there was none). Size, BlockSize, Name and
+// IsXOF have no error channel, touch no C object and keep answering what the Hash was built with, as
+// ossl-go's do.
 type Hash struct {
 	mu      sync.Mutex
 	ctx     *C.EVP_MD_CTX
@@ -190,7 +192,8 @@ func (h *Hash) Reset() {
 	}
 }
 
-// Err returns the first error Write, Sum or Reset latched, or ErrClosed once a method ran after Close.
+// Err returns the first error Write, Sum or Reset latched, or ErrClosed once Sum or Reset ran after Close.
+// Write and SumXOF after Close return ErrClosed themselves and latch nothing.
 func (h *Hash) Err() error {
 	if h == nil {
 		return ErrClosed

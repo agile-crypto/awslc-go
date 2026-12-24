@@ -297,6 +297,98 @@ func TestKDFCostBounds(t *testing.T) {
 	}
 }
 
+// TestKDFHashedBudgetEdges pins the shared hashed-input bound, blocks × perBlock <= maxKDFHashed (1 GiB),
+// at its exact edge: a product of exactly 1 GiB is taken and one byte more is refused, for single-block and
+// many-block calls, and the check never overflows. It checks checkHashed against a uint64 product on random
+// inputs, and HKDF's and SSKDF's checks, which feed it, at the same edge with real slices; the over-budget
+// calls of every KDF are in TestKDFCostBounds. Nothing here hashes a byte.
+func TestKDFHashedBudgetEdges(t *testing.T) {
+	for _, e := range []struct {
+		blocks, perBlock int
+		ok               bool
+	}{
+		{1, maxKDFHashed, true},
+		{1, maxKDFHashed + 1, false},
+		{2, maxKDFHashed / 2, true},
+		{2, maxKDFHashed/2 + 1, false},
+		{1024, 1 << 20, true},
+		{1024, 1<<20 + 1, false},
+		{3, maxKDFHashed / 3, true}, // 3 × 357913941 = 2^30 - 1
+		{3, maxKDFHashed/3 + 1, false},
+		{maxKDFOutput, 16, true}, // 2^26 blocks of 16 bytes: exactly 2^30
+		{maxKDFOutput, 17, false},
+		{1, 0, true},
+		{maxKDFOutput, 0, true},
+		{2, math.MaxInt, false},
+		{math.MaxInt, 1, false},
+	} {
+		if err := checkHashed("test", e.blocks, e.perBlock); (err == nil) != e.ok {
+			t.Errorf("checkHashed(%d blocks, %d bytes) = %v; want ok %v", e.blocks, e.perBlock, err, e.ok)
+		}
+	}
+	// The same bound against an independent oracle: the product computed in uint64, on random inputs around
+	// the edge (b × ⌊2^30/b⌋ + d for small d) and anywhere.
+	rnd := uint64(0x9e3779b97f4a7c15)
+	next := func() uint64 { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return rnd }
+	for i := 0; i < 10000; i++ {
+		b := int(next()%uint64(maxKDFOutput)) + 1
+		var p int
+		if i%2 == 0 {
+			p = maxKDFHashed/b + int(next()%5) - 2
+			if p < 0 {
+				p = 0
+			}
+		} else {
+			p = int(next() % (2 * maxKDFHashed))
+		}
+		want := uint64(b)*uint64(p) <= maxKDFHashed
+		if err := checkHashed("test", b, p); (err == nil) != want {
+			t.Fatalf("checkHashed(%d blocks, %d bytes) = %v; want ok %v (product %d)", b, p, err, want,
+				uint64(b)*uint64(p))
+		}
+	}
+	// Through the KDFs' own checks, with real inputs of the edge lengths: 1024 SHA-256 blocks of output
+	// (32768 bytes) and 1 MiB of SSKDF secret or info, or 128 blocks and 8 MiB of HKDF info (HKDF stops at
+	// 255 blocks), is exactly 1 GiB hashed; one byte more is over.
+	at, over := make([]byte, 1<<20), make([]byte, 1<<20+1)
+	hat, hover := make([]byte, 8<<20), make([]byte, 8<<20+1)
+	const n = 1024 * 32
+	if err := checkHKDF("HKDF", SHA256, hat, 128*32)(); err != nil {
+		t.Errorf("HKDF info 8 MiB × 128 blocks (exactly 1 GiB): %v", err)
+	}
+	if err := checkHKDF("HKDF", SHA256, hover, 128*32)(); err == nil {
+		t.Error("HKDF info 8 MiB + 1 × 128 blocks: taken; want refused")
+	}
+	if err := checkSSKDF("SSKDFDigest", SHA256, at, at, n); err != nil {
+		t.Errorf("SSKDF secret and info 1 MiB × 1024 blocks (exactly 1 GiB each): %v", err)
+	}
+	if err := checkSSKDF("SSKDFDigest", SHA256, over, at, n); err == nil {
+		t.Error("SSKDF secret 1 MiB + 1 × 1024 blocks: taken; want refused")
+	}
+	if err := checkSSKDF("SSKDFDigest", SHA256, at, over, n); err == nil {
+		t.Error("SSKDF info 1 MiB + 1 × 1024 blocks: taken; want refused")
+	}
+	// And one byte over through the public API: refused in Go, with no cgo call.
+	pw := []byte("password")
+	for _, c := range []struct {
+		name string
+		call func() ([]byte, error)
+	}{
+		{"KBKDF info 1 MiB + 1 × 1024 blocks", func() ([]byte, error) { return Default.KBKDF(SHA256, pw, over, n) }},
+		{"PBKDF2 salt 1 MiB + 1 × 1024 blocks", func() ([]byte, error) { return Default.PBKDF2(SHA256, pw, over, 1, n) }},
+		{"HKDFExpand info 8 MiB + 1 × 128 blocks", func() ([]byte, error) {
+			return Default.HKDFExpand(SHA256, bytes.Repeat([]byte{1}, 32), hover, 128*32)
+		}},
+	} {
+		before := runtime.NumCgoCall()
+		out, err := c.call()
+		if err == nil || out != nil || runtime.NumCgoCall() != before {
+			t.Errorf("%s: %d bytes, %v, %d cgo calls; want refused in Go", c.name, len(out), err,
+				runtime.NumCgoCall()-before)
+		}
+	}
+}
+
 // TestKDFSecretsCrossInOneCall checks R1 for the KDFs: after one warm-up call, one call of HKDF, PBKDF2,
 // Scrypt, SSKDF (both variants) and KBKDF makes exactly one cgo call, the shim that receives every input,
 // secrets included, as pointers to Go memory.

@@ -250,9 +250,9 @@ func TestXOFNotEmpty(t *testing.T) {
 	}
 }
 
-// TestHashAfterCloseIsErrClosed checks R7 for Hash and its constructors: after Close every method reports
-// ErrClosed (Sum through Err), Close is idempotent, and a closed or nil Context and an unknown name build
-// nothing.
+// TestHashAfterCloseIsErrClosed checks R7 for Hash and its constructors: after Close, Write and SumXOF
+// return ErrClosed and Sum and Reset latch it for Err, Close is idempotent, and a closed or nil Context and
+// an unknown name build nothing.
 func TestHashAfterCloseIsErrClosed(t *testing.T) {
 	h, err := Default.NewHash(SHA256)
 	if err != nil {
@@ -267,8 +267,16 @@ func TestHashAfterCloseIsErrClosed(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
+	// Err reports only what Sum or Reset latched (the Hash doc): nothing yet, and Write and SumXOF after
+	// Close return ErrClosed without latching it.
+	if err := h.Err(); err != nil {
+		t.Errorf("Err right after Close = %v; want nil until Sum or Reset runs", err)
+	}
 	if n, err := h.Write([]byte("x")); n != 0 || !errors.Is(err, ErrClosed) {
 		t.Errorf("Write after Close = %d, %v", n, err)
+	}
+	if err := h.Err(); err != nil {
+		t.Errorf("Err after Write after Close = %v; want nil (Write does not latch)", err)
 	}
 	if out := h.Sum([]byte("p")); !bytes.Equal(out, []byte("p")) || !errors.Is(h.Err(), ErrClosed) {
 		t.Errorf("Sum after Close = %x, Err %v", out, h.Err())
