@@ -53,4 +53,52 @@
 // Algorithm names are closed enums (DigestName, CipherName, MACName, KeyAlgorithm, Curve) with ossl-go's
 // constant names; Parse*Name reads them from configuration and refuses names this AWS-LC release does not
 // have.
+//
+// # Keys and encodings
+//
+// A Key is RSA (2048 to 16384 bits), EC (P-224, P-256, P-384, P-521), Ed25519 or ML-DSA-44/65/87; X25519
+// and ML-KEM keys come with key agreement and KEMs. Key encodings are byte-identical to ossl-go's and
+// OpenSSL 3.5's for the same key: PKCS#8 (EVP_marshal_private_key), SEC1 (EC_KEY_marshal_private_key with
+// the key's own encoding flags, so a key parsed without publicKey is re-emitted without it, as ossl-go
+// does), SPKI and raw. An ML-DSA key is written in OpenSSL 3.5's default PKCS#8 form, seed and expanded key
+// (AWS-LC's own form is the seed only); one parsed without its seed is written with the expanded key only,
+// as OpenSSL does. Every ML-DSA form OpenSSL writes is read. Parsed DER is read in place, and private-key
+// output is wiped in C after its one copy into the returned slice. The PEM parsers read the block
+// themselves (not through encoding/pem) and wipe the base64 and DER they decode on every path, a refused
+// input included; the PEM text the caller passes, and the text the PEM marshallers return, hold the key:
+// Zero them when done.
+//
+// The parsers differ from ossl-go's in four ways, all deliberate:
+//
+//  1. A public key that does not match the private key is rejected (Ed25519 PKCS#8 v2 with its public
+//     key, EC SEC1 with publicKey); ossl-go accepts it.
+//  2. A key parsed from SEC1 with explicit curve parameters is re-emitted with the named curve (121 bytes
+//     for P-256); ossl-go re-emits it with the explicit parameters (364 bytes).
+//  3. ParsePKCS8PrivateKey rejects SEC1 bytes; ossl-go's accepts them.
+//  4. ParseSEC1PrivateKey rejects PKCS#8 bytes; ossl-go's accepts them.
+//
+// SEC1 without curve parameters, which only AWS-LC writes, is rejected, as ossl-go and OpenSSL reject it.
+// Trailing bytes after a DER structure are an error.
+//
+// # Signatures
+//
+// Sign and Verify go through EVP_DigestSign and EVP_DigestVerify, which hash the message themselves, for
+// every key type; ML-DSA signs the message (pure ML-DSA, with an optional context). The defaults are
+// ossl-go's: RSA signs with RSASSA-PSS (salt as long as the digest), and the digest follows the key's
+// security level (SHA2-256 below 192 bits, SHA2-384 at or above). Options a key type cannot honour are
+// errors.
+//
+// SignDigest and VerifyDigest sign a digest the caller computed, without hashing it again, with
+// EVP_PKEY_sign: RSA and EC keys (the digest must be as long as the one SignOptions.Digest names), and
+// Ed25519 keys with Prehash (Ed25519ph over a 64-byte SHA-512 prehash). On an ML-DSA key or a pure Ed25519
+// key they return ErrUnavailable: AWS-LC's EVP_PKEY_sign on ML-DSA signs an external mu, not a digest, so
+// the binding never passes an ML-DSA key to it (checked in Go and again in C).
+//
+// Differences from ossl-go: SignOptions.Deterministic (RFC 6979 ECDSA, deterministic ML-DSA) and
+// Ed25519ctx (a Context on Ed25519 without Prehash) return ErrUnavailable, because AWS-LC's EVP interface
+// offers neither; Ed448 is not available.
+//
+// NewSigner and NewVerifier stream a message for RSA and EC keys; Ed25519 and ML-DSA sign in one pass and
+// refuse a stream, as in ossl-go. A Signer or Verifier holds its own reference to the key and keeps working
+// after the Key is closed.
 package awslc

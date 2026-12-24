@@ -283,6 +283,140 @@ static awslc_res awslc_test_result(int rc, int lib, int reason) {
 static void awslc_test_strerror(int e, char *buf, size_t n) {
   snprintf(buf, n, "%s", strerror(e));
 }
+
+// ---- Keys ----
+
+#include <openssl/bytestring.h>
+#include <openssl/evp.h>
+
+// awslc_test_i2d_private writes i2d_PrivateKey(key) (SEC1 for an EC key) into out (cap bytes) and returns
+// its length, or -1. It is the reference F-55 compares MarshalSEC1 with.
+static int awslc_test_i2d_private(const EVP_PKEY *key, uint8_t *out, size_t cap) {
+  uint8_t *der = NULL;
+  int n = i2d_PrivateKey(key, &der);
+  ERR_clear_error();
+  if (n < 0 || (size_t)n > cap) {
+    OPENSSL_free(der);
+    return -1;
+  }
+  memcpy(out, der, (size_t)n);
+  OPENSSL_free(der);
+  return n;
+}
+
+// awslc_test_native_pkcs8 writes AWS-LC's own EVP_marshal_private_key output into out (cap bytes) and
+// returns its length, or -1: for ML-DSA the form MarshalPKCS8 does not emit (F-20).
+static int awslc_test_native_pkcs8(const EVP_PKEY *key, uint8_t *out, size_t cap) {
+  CBB cbb;
+  uint8_t *der = NULL;
+  size_t n = 0;
+  int ret = -1;
+  if (CBB_init(&cbb, 0) && EVP_marshal_private_key(&cbb, key) && CBB_finish(&cbb, &der, &n) && n <= cap) {
+    memcpy(out, der, n);
+    ret = (int)n;
+  } else {
+    CBB_cleanup(&cbb);
+  }
+  OPENSSL_free(der);
+  ERR_clear_error();
+  return ret;
+}
+
+// awslc_test_plant_openssl_free copies n bytes into an OPENSSL_malloc'd buffer, a byte at a time (no vector
+// register keeps them), and frees it with OPENSSL_free only: the F-06 probe.
+static void awslc_test_plant_openssl_free(const uint8_t *src, size_t n) {
+  volatile uint8_t *p = OPENSSL_malloc(n);
+  if (p == NULL) abort();
+  for (size_t i = 0; i < n; i++) p[i] = src[i];
+  OPENSSL_free((void *)p);
+}
+
+// ---- Signatures ----
+
+#include <openssl/ec_key.h>
+#include <openssl/nid.h>
+#include <openssl/rsa.h>
+
+// awslc_test_pqsetter runs R18's check on a ctx made for key type id (EC with a P-256 key, or RSA keygen):
+// awslc_pctx_pqdsa_set_params must fail, and the ctx must still work: for EC, an ECDSA signature over a
+// SHA-256 digest from that ctx is written to sig (*siglen) for Go to verify; for RSA, keygen of rsabits on
+// that ctx must succeed. *setter is the setter's return, *raw that of AWS-LC's own unchecked setter on a
+// second ctx of the same kind, and *used_ok whether the ctx worked after the checked setter.
+static awslc_res awslc_test_pqsetter(int id, EVP_PKEY *eckey, const uint8_t *dg, size_t dglen, uint8_t *sig,
+                                     size_t *siglen, int *setter, int *raw, int *used_ok) {
+  AWSLC_BEGIN(res);
+  awslc_pctx p = {NULL, 0};
+  EVP_PKEY_CTX *other = NULL;
+  EVP_PKEY *k = NULL;
+  *setter = *raw = *used_ok = -1;
+  res.rc = AWSLC_FAIL;
+  if (id == EVP_PKEY_EC) {
+    if (!awslc_pctx_new_key(&p, eckey) || !EVP_PKEY_sign_init(p.ctx) ||
+        !EVP_PKEY_CTX_set_signature_md(p.ctx, EVP_sha256())) goto out;
+    other = EVP_PKEY_CTX_new(eckey, NULL);
+    if (other == NULL || !EVP_PKEY_sign_init(other)) goto out;
+  } else {
+    if (!awslc_pctx_new_id(&p, EVP_PKEY_RSA) || !EVP_PKEY_keygen_init(p.ctx) ||
+        !EVP_PKEY_CTX_set_rsa_keygen_bits(p.ctx, 2048)) goto out;
+    other = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    if (other == NULL || !EVP_PKEY_keygen_init(other)) goto out;
+  }
+  *setter = awslc_pctx_pqdsa_set_params(&p, NID_MLDSA65);
+  ERR_clear_error();
+  *raw = EVP_PKEY_CTX_pqdsa_set_params(other, NID_MLDSA65);  // F-08: on a keyless ctx, 1 and ctx->data overwritten
+  ERR_clear_error();
+  if (*setter == 1) {
+    // The setter let the call through: the ctx may be overwritten, and using it (an RSA keygen whose size is
+    // now a pointer) may not end. Report it unused.
+    *used_ok = 0;
+  } else if (id == EVP_PKEY_EC) {
+    *used_ok = EVP_PKEY_sign(p.ctx, sig, siglen, dg, dglen);
+  } else {
+    *used_ok = EVP_PKEY_keygen(p.ctx, &k) == 1 && EVP_PKEY_bits(k) == 2048;
+  }
+  res.rc = AWSLC_OK;
+out:
+  EVP_PKEY_free(k);
+  EVP_PKEY_CTX_free(other);
+  awslc_pctx_free(&p);
+  AWSLC_END(res);
+}
+
+// awslc_test_secp256k1 generates a secp256k1 key and signs and verifies msg with ECDSA-SHA256 through
+// EVP_PKEY_EC (F-17). Returns 1 when all three succeed.
+static int awslc_test_secp256k1(const uint8_t *msg, size_t n) {
+  EC_KEY *ec = EC_KEY_new_by_curve_name(NID_secp256k1);
+  EVP_PKEY *k = EVP_PKEY_new();
+  EVP_MD_CTX *md = EVP_MD_CTX_new();
+  uint8_t sig[128];
+  size_t sl = sizeof(sig);
+  int ok = ec != NULL && k != NULL && md != NULL && EC_KEY_generate_key(ec) && EVP_PKEY_assign_EC_KEY(k, ec);
+  if (ok) ec = NULL;
+  ok = ok && EVP_DigestSignInit(md, NULL, EVP_sha256(), NULL, k) && EVP_DigestSign(md, sig, &sl, msg, n);
+  EVP_MD_CTX_free(md);
+  md = EVP_MD_CTX_new();
+  ok = ok && md != NULL && EVP_DigestVerifyInit(md, NULL, EVP_sha256(), NULL, k) &&
+       EVP_DigestVerify(md, sig, sl, msg, n) == 1;
+  EVP_MD_CTX_free(md);
+  EC_KEY_free(ec);
+  EVP_PKEY_free(k);
+  ERR_clear_error();
+  return ok;
+}
+
+// awslc_test_new_id reports whether EVP_PKEY_CTX_new_id(id) gives a ctx (F-39: Ed448, X448).
+static int awslc_test_new_id(int id) {
+  EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_id(id, NULL);
+  int ok = c != NULL;
+  EVP_PKEY_CTX_free(c);
+  ERR_clear_error();
+  return ok;
+}
+
+static int awslc_test_id_ed448(void) { return EVP_PKEY_ED448; }
+static int awslc_test_id_x448(void) { return EVP_PKEY_X448; }
+static int awslc_test_id_ec(void) { return EVP_PKEY_EC; }
+static int awslc_test_id_rsa(void) { return EVP_PKEY_RSA; }
 */
 import "C"
 
@@ -508,4 +642,88 @@ func testNameInfo(kind, id int) (nid, size int, sn string, ok bool) {
 		sn = C.GoString(p)
 	}
 	return int(n), int(s), sn, ok
+}
+
+// testKeyBytes runs a C hook that writes up to 16 KiB about k and returns what it wrote, or nil.
+func testKeyBytes(k *Key, f func(p *C.EVP_PKEY, out *C.uint8_t, cap C.size_t) C.int) []byte {
+	buf := make([]byte, 16384)
+	var n C.int
+	if err := k.use(func(p *C.EVP_PKEY) error {
+		n = f(p, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+		return nil
+	}); err != nil || n < 0 {
+		return nil
+	}
+	return buf[:n]
+}
+
+// testI2DPrivateKey returns i2d_PrivateKey of k: SEC1 for an EC key (the F-55 reference).
+func testI2DPrivateKey(k *Key) []byte {
+	return testKeyBytes(k, func(p *C.EVP_PKEY, out *C.uint8_t, cap C.size_t) C.int {
+		return C.awslc_test_i2d_private(p, out, cap)
+	})
+}
+
+// testNativePKCS8 returns AWS-LC's own EVP_marshal_private_key output for k (F-20).
+func testNativePKCS8(k *Key) []byte {
+	return testKeyBytes(k, func(p *C.EVP_PKEY, out *C.uint8_t, cap C.size_t) C.int {
+		return C.awslc_test_native_pkcs8(p, out, cap)
+	})
+}
+
+// testPlantOpenSSLFree copies secret into an OPENSSL_malloc'd buffer, a byte at a time, and frees it with
+// OPENSSL_free and nothing else: whether AWS-LC's own free wipes it is F-06.
+func testPlantOpenSSLFree(secret []byte) {
+	C.awslc_test_plant_openssl_free((*C.uint8_t)(unsafe.Pointer(&secret[0])), C.size_t(len(secret)))
+}
+
+// testDigestShim calls the digest-sign or digest-verify shim directly with k and a zero-option set (no
+// prehash), skipping Go's checkDigestOptions: what C does with a key Go would refuse (R27). It returns the
+// shim's rc and outlen, and the output buffer (sign) as the shim left it.
+func testDigestShim(k *Key, verify bool, digest []byte) (rc int, outlen int, out []byte) {
+	out = make([]byte, 8192)
+	_ = k.use(func(p *C.EVP_PKEY) error {
+		var o C.awslc_sign_opts
+		o.digest = C.int(SHA512)
+		var res C.awslc_res
+		if verify {
+			res = C.awslc_verify_digest(p, &o, cbytes(digest), C.size_t(len(digest)), cbytes(out), C.size_t(64))
+		} else {
+			res = C.awslc_sign_digest(p, &o, cbytes(digest), C.size_t(len(digest)), cbytes(out), C.size_t(len(out)))
+		}
+		rc, outlen = int(res.rc), int(res.outlen)
+		return nil
+	})
+	return rc, outlen, out
+}
+
+// testPQSetter runs awslc_test_pqsetter for an EC P-256 key (ec != nil, with a SHA-256 digest dg) or an RSA
+// keygen ctx (ec == nil).
+func testPQSetter(ec *Key, dg []byte) (setter, raw, usedOK int, sig []byte, err error) {
+	var s, r, u C.int
+	buf := make([]byte, 256)
+	n := C.size_t(len(buf))
+	run := func(id C.int, p *C.EVP_PKEY, d *C.uint8_t, dn C.size_t) {
+		res := C.awslc_test_pqsetter(id, p, d, dn, cbytes(buf), &n, &s, &r, &u)
+		err = resultError("testPQSetter", &res)
+	}
+	if ec != nil {
+		_ = ec.use(func(p *C.EVP_PKEY) error {
+			run(C.awslc_test_id_ec(), p, cbytes(dg), C.size_t(len(dg)))
+			return nil
+		})
+	} else {
+		run(C.awslc_test_id_rsa(), nil, nil, 0)
+	}
+	return int(s), int(r), int(u), buf[:n], err
+}
+
+// testSecp256k1 reports whether secp256k1 ECDSA works through EVP_PKEY_EC (F-17).
+func testSecp256k1(msg []byte) bool {
+	return C.awslc_test_secp256k1(cbytes(msg), C.size_t(len(msg))) == 1
+}
+
+// testEd448X448 reports whether EVP_PKEY_CTX_new_id gives a ctx for Ed448 and for X448 (F-39).
+func testEd448X448() (ed448, x448 bool) {
+	return C.awslc_test_new_id(C.awslc_test_id_ed448()) == 1, C.awslc_test_new_id(C.awslc_test_id_x448()) == 1
 }
