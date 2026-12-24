@@ -87,7 +87,8 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestAEADCloseIsSafeAgainstInFlightOperations TestCipherCloseIsSafeAgainstInFlightOperations \
 	TestKeyWrapCloseIsSafeAgainstInFlightOperations TestAEADConcurrentSealOpen TestAEADCtxInSecureBuffer \
 	TestResidueAEADOpen TestResidueCipherDecrypt TestResidueAEADKeyAfterClose TestResidueCipherKeyAfterClose \
-	TestResidueKeyWrapKeyAfterClose
+	TestResidueKeyWrapKeyAfterClose \
+	TestShimClearsVectorRegisters TestDigestSizeMatchesC
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \

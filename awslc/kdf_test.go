@@ -143,6 +143,7 @@ func TestKBKDFKAT(t *testing.T) {
 // call (runtime.NumCgoCall does not move), and that the edge values just inside are taken.
 func TestKDFCostBounds(t *testing.T) {
 	pw, salt := []byte("password"), []byte("salt")
+	bigInput := make([]byte, 8<<20) // 8 MiB: with 255 or more output blocks, over 2^30 bytes hashed
 	refused := []struct {
 		name string
 		call func() ([]byte, error)
@@ -175,6 +176,42 @@ func TestKDFCostBounds(t *testing.T) {
 		{"SSKDFHMAC empty secret", func() ([]byte, error) { return Default.SSKDFHMAC(SHA256, nil, nil, nil, 32) }},
 		{"KBKDF empty secret", func() ([]byte, error) { return Default.KBKDF(SHA256, nil, nil, 32) }},
 		{"KBKDF XOF digest", func() ([]byte, error) { return Default.KBKDF(SHAKE256, pw, nil, 32) }},
+		// Whole-call work, not only each parameter: every one of these passes each single bound.
+		{"PBKDF2 max iterations × 2 blocks", func() ([]byte, error) {
+			return Default.PBKDF2(SHA256, pw, salt, maxPBKDF2Iterations, 33)
+		}},
+		{"PBKDF2 max iterations × max output", func() ([]byte, error) {
+			return Default.PBKDF2(SHA256, pw, salt, maxPBKDF2Iterations, maxKDFOutput)
+		}},
+		{"PBKDF2 3 iterations × max output, SHA1", func() ([]byte, error) {
+			return Default.PBKDF2(SHA1, pw, salt, 3, maxKDFOutput)
+		}},
+		{"scrypt N 2^19, r 2, p 2^19-1 (memory exactly 256 MiB)", func() ([]byte, error) {
+			return Default.Scrypt(pw, salt, 1<<19, 2, 1<<19-1, 32)
+		}},
+		{"scrypt N 2^14, r 8, p 2^12", func() ([]byte, error) { return Default.Scrypt(pw, salt, 1<<14, 8, 1<<12, 32) }},
+		// Limits AWS-LC enforces itself, now checked in Go first.
+		{"HKDF output 255 blocks + 1", func() ([]byte, error) { return Default.HKDF(SHA256, pw, salt, nil, 255*32+1) }},
+		{"HKDFExpand output 255 blocks + 1", func() ([]byte, error) {
+			return Default.HKDFExpand(SHA256, bytes.Repeat([]byte{1}, 32), nil, 255*32+1)
+		}},
+		{"HKDF SHA512 output 255 blocks + 1", func() ([]byte, error) { return Default.HKDF(SHA512, pw, salt, nil, 255*64+1) }},
+		{"SSKDFHMAC salt SHRT_MAX + 1", func() ([]byte, error) {
+			return Default.SSKDFHMAC(SHA256, pw, nil, make([]byte, maxSSKDFSalt+1), 32)
+		}},
+		// Bytes hashed per output block × output blocks, for every KDF whose loop re-hashes an input per
+		// block, bounded at 2^30 bytes hashed per call (maxKDFHashed): each case below hashes 2 GiB or more.
+		{"HKDFExpand info × 255 blocks", func() ([]byte, error) {
+			return Default.HKDFExpand(SHA256, bytes.Repeat([]byte{1}, 32), bigInput, 255*32)
+		}},
+		{"HKDF info × 255 blocks", func() ([]byte, error) { return Default.HKDF(SHA256, pw, salt, bigInput, 255*32) }},
+		{"SSKDFDigest secret × blocks", func() ([]byte, error) { return Default.SSKDFDigest(SHA256, bigInput, nil, 1<<20) }},
+		{"SSKDFDigest info × blocks", func() ([]byte, error) { return Default.SSKDFDigest(SHA256, pw, bigInput, 1<<20) }},
+		{"SSKDFHMAC secret × blocks", func() ([]byte, error) { return Default.SSKDFHMAC(SHA256, bigInput, nil, nil, 1<<20) }},
+		{"KBKDF info × blocks", func() ([]byte, error) { return Default.KBKDF(SHA256, pw, bigInput, 1<<20) }},
+		{"PBKDF2 salt × blocks", func() ([]byte, error) { return Default.PBKDF2(SHA256, pw, bigInput, 1, 1<<20) }},
+		{"scrypt salt × lanes", func() ([]byte, error) { return Default.Scrypt(pw, bigInput, 2, 1, 1<<13, 32) }},
+		{"scrypt lanes × output", func() ([]byte, error) { return Default.Scrypt(pw, salt, 2, 1, 1<<14, maxKDFOutput) }},
 	}
 	for _, tc := range refused {
 		before := runtime.NumCgoCall()
@@ -194,13 +231,61 @@ func TestKDFCostBounds(t *testing.T) {
 	if _, err := Default.PBKDF2(SHA256, pw, salt, 1, maxKDFOutput/1024); err != nil {
 		t.Errorf("PBKDF2 64 KiB output: %v", err)
 	}
-	// The memory bound's exact edges, 128·r·(N+p+1) <= 256 MiB, checked without allocating: r 2, N 2^19
-	// leaves room for p up to 2^19 - 1; N 2^20 is 512 bytes over.
+	if _, err := Default.HKDF(SHA256, pw, salt, nil, 255*32); err != nil {
+		t.Errorf("HKDF 255 blocks: %v", err)
+	}
+	if _, err := Default.SSKDFHMAC(SHA256, pw, nil, make([]byte, maxSSKDFSalt), 32); err != nil {
+		t.Errorf("SSKDFHMAC salt SHRT_MAX: %v", err)
+	}
+	// The work bounds' exact edges, checked without running the work: iterations × blocks <= 10^7 for
+	// PBKDF2, N·r·p <= 2^21 for scrypt.
+	for _, e := range []struct {
+		d     DigestName
+		iter  int
+		n     int
+		ok    bool
+		label string
+	}{
+		{SHA256, maxPBKDF2Iterations, 32, true, "max iterations, 1 block"},
+		{SHA256, maxPBKDF2Iterations, 33, false, "max iterations, 2 blocks"},
+		{SHA256, maxPBKDF2Iterations / 2, 64, true, "half, 2 blocks"},
+		{SHA256, maxPBKDF2Iterations/2 + 1, 64, false, "half + 1, 2 blocks"},
+		{SHA256, 1, maxKDFOutput, true, "1 iteration, 2^21 SHA-256 blocks"},
+		{MD5, 2, maxKDFOutput, true, "2 iterations, 2^22 MD5 blocks"},
+		{MD5, 3, maxKDFOutput, false, "3 iterations, 2^22 MD5 blocks"},
+		{SHA1, 2, maxKDFOutput, true, "2 iterations, 3355444 SHA-1 blocks"},
+		{SHA1, 3, maxKDFOutput, false, "3 iterations, 3355444 SHA-1 blocks"},
+	} {
+		if err := checkPBKDF2(e.d, e.iter, e.n); (err == nil) != e.ok {
+			t.Errorf("checkPBKDF2(%v, %d, %d) (%s) = %v; want ok %v", e.d, e.iter, e.n, e.label, err, e.ok)
+		}
+	}
 	for _, e := range []struct {
 		N, r, p int
 		ok      bool
 	}{
-		{1 << 19, 2, 1<<19 - 1, true},
+		{1 << 19, 2, 2, true},   // N·r·p = 2^21, memory 128 MiB
+		{1 << 19, 2, 3, false},  // one lane over
+		{1 << 14, 8, 16, true},  // 2^21: RFC 7914 §2's interactive parameters, 16 lanes
+		{1 << 14, 8, 17, false}, // one lane over
+		{1 << 16, 8, 4, true},   // 2^21: TestKDFRunsOnCallingThread's call
+		{1 << 21, 1, 1, false},  // work 2^21, but memory 256 MiB + 256 bytes: the memory bound refuses it
+	} {
+		if err := checkScrypt(e.N, e.r, e.p); (err == nil) != e.ok {
+			t.Errorf("checkScrypt(N %d, r %d, p %d) = %v; want ok %v", e.N, e.r, e.p, err, e.ok)
+		}
+	}
+	// The memory bound's exact edges, 128·r·(N+p+1) <= 256 MiB, checked without allocating. N 2, r 2^19, p 1
+	// needs exactly 256 MiB and little work (N·r·p 2^20): taken; one more r is over. r 2, N 2^19, p 2^19 - 1
+	// also needs exactly 256 MiB, but its work is N·r·p = 2^39, so the work bound refuses it; it was taken
+	// before the work bound existed. N 2^20 is 512 bytes over.
+	for _, e := range []struct {
+		N, r, p int
+		ok      bool
+	}{
+		{2, 1 << 19, 1, true},
+		{2, 1<<19 + 1, 1, false},
+		{1 << 19, 2, 1<<19 - 1, false},
 		{1 << 19, 2, 1 << 19, false},
 		{1 << 20, 2, 1, false},
 		{1 << 15, 1, 1, true},  // N < 2^(16·r) for r 1
@@ -341,5 +426,19 @@ func TestKDFMatchesStdlib(t *testing.T) {
 	ctx.Close()
 	if out, err := ctx.HKDF(SHA256, secret, salt, nil, 32); out != nil || !errors.Is(err, ErrClosed) {
 		t.Errorf("HKDF on a closed Context = %x, %v", out, err)
+	}
+}
+
+// TestDigestSizeMatchesC checks the Go table the KDF bounds use (digestSize) against AWS-LC's EVP_MD_size for
+// every digest, so that a bound computed in Go counts the blocks the C call will make.
+func TestDigestSizeMatchesC(t *testing.T) {
+	for d := SHA1; d <= MD5; d++ {
+		_, size, _, ok := testNameInfo(nameKindDigest, int(d))
+		if !ok {
+			t.Fatalf("%v: no C name info", d)
+		}
+		if got := digestSize(d); got != size {
+			t.Errorf("digestSize(%v) = %d; EVP_MD_size = %d", d, got, size)
+		}
 	}
 }
