@@ -522,7 +522,65 @@ func TestParseRawRejectsWrongLength(t *testing.T) {
 			if calls != 0 {
 				t.Errorf("%v %s: %d cgo calls before refusing (%v); want 0", alg, c.what, calls, err)
 			}
+			// Only an ML-DSA private key names the seed as a second valid length.
+			wantSeed := alg != Ed25519 && strings.HasPrefix(c.what, "private")
+			if got := strings.Contains(err.Error(), "(the seed)"); got != wantSeed {
+				t.Errorf("%v %s: error %q names the seed: %v, want %v", alg, c.what, err, got, wantSeed)
+			}
 		}
+	}
+}
+
+// TestParseRawPrivateKeyMLDSASeed checks that ParseRawPrivateKey takes a 32-byte ML-DSA seed for each of
+// ML-DSA-44/65/87 (F40). The seed is the one inside OpenSSL 3.5.10's seed-only PKCS#8 fixture; the key it
+// builds must have OpenSSL's SPKI, re-emit OpenSSL's seed-and-expanded PKCS#8, give OpenSSL's expanded key
+// as its raw private key, and keep its public key through a PKCS#8 PEM round trip.
+func TestParseRawPrivateKeyMLDSASeed(t *testing.T) {
+	for _, c := range []struct {
+		level string
+		alg   KeyAlgorithm
+	}{
+		{"44", MLDSA44},
+		{"65", MLDSA65},
+		{"87", MLDSA87},
+	} {
+		t.Run("ML-DSA-"+c.level, func(t *testing.T) {
+			f := func(form string) []byte { return fixture(t, "mldsa/mldsa"+c.level+"-"+form+".der") }
+			seedOnly, privOnly := f("seed-only"), f("priv-only")
+			seed := bytes.Clone(seedOnly[len(seedOnly)-mldsaSeedLen:])
+			k, err := Default.ParseRawPrivateKey(c.alg, seed)
+			if err != nil {
+				t.Fatalf("ParseRawPrivateKey(%v, 32-byte seed): %v", c.alg, err)
+			}
+			defer k.Close()
+			if got, err := k.Type(); err != nil || got != c.alg {
+				t.Errorf("Type() = %v, %v; want %v", got, err, c.alg)
+			}
+			mustEqual(t, "SPKI of the seed-parsed key", k.MarshalSPKI, f("spki"))
+			mustEqual(t, "PKCS#8 of the seed-parsed key", k.MarshalPKCS8, f("seed-priv"))
+			mustEqual(t, "raw private key of the seed-parsed key", k.MarshalRawPrivateKey,
+				privOnly[len(privOnly)-rawPrivateLen[c.alg]:])
+			text, err := k.MarshalPKCS8PEM()
+			if err != nil {
+				t.Fatalf("MarshalPKCS8PEM: %v", err)
+			}
+			k2, err := Default.ParsePKCS8PrivateKeyPEM(text)
+			if err != nil {
+				t.Fatalf("ParsePKCS8PrivateKeyPEM: %v", err)
+			}
+			defer k2.Close()
+			mustEqual(t, "SPKI after a PKCS#8 PEM round trip", k2.MarshalSPKI, f("spki"))
+			// The seed length is a private key's only: a 32-byte ML-DSA public key is refused, in Go (R13).
+			before := runtime.NumCgoCall()
+			kp, err := Default.ParseRawPublicKey(c.alg, seed)
+			calls := runtime.NumCgoCall() - before
+			if err == nil {
+				kp.Close()
+				t.Errorf("ParseRawPublicKey(%v) accepted a 32-byte key", c.alg)
+			} else if calls != 0 {
+				t.Errorf("ParseRawPublicKey(%v, 32 bytes): %d cgo calls before refusing (%v); want 0", c.alg, calls, err)
+			}
+		})
 	}
 }
 
