@@ -88,7 +88,8 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestDigestShimRejectsMLDSAKeyInC TestPQDSASetParamsRejectsWrongKeyType TestKeyCloseDuringSign \
 	TestSignOptionsRejectsInapplicableOptions TestSignContextLengthLimit TestConcurrentSignVerifyOnSharedKey \
 	TestEd25519RFC8032 TestMLDSAFIPS204KAT TestECDSAP1363 \
-	TestSignDeterministicUnavailable TestSecp256k1Available TestEd448X448Unavailable
+	TestSignDeterministicUnavailable TestSecp256k1Available TestEd448X448Unavailable \
+	TestSignerOutlivesKeyClose TestDifferentialSignVerify TestDifferentialSignVerifyWithOsslGo
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \
