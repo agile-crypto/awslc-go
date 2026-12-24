@@ -1057,3 +1057,84 @@ out:
   EVP_PKEY_free(ph);
   AWSLC_END(res);
 }
+
+// ---- Streaming Signer and Verifier ----
+
+awslc_res awslc_stream_new(EVP_PKEY *key, const awslc_sign_opts *o, int verify, EVP_MD_CTX **out, EVP_PKEY **owned) {
+  AWSLC_BEGIN(res);
+  EVP_MD_CTX *md = NULL;
+  EVP_PKEY *ph = NULL;
+  *out = NULL;
+  *owned = NULL;
+  res.rc = AWSLC_FAIL;
+  int id = EVP_PKEY_id(key);
+  if ((id != EVP_PKEY_RSA && id != EVP_PKEY_EC) || o->prehash) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);  // one-shot key types: Key.Sign
+    goto out;
+  }
+  md = EVP_MD_CTX_new();
+  if (md == NULL || !sign_init(md, key, o, verify, &ph) || !EVP_PKEY_up_ref(key)) {
+    goto out;
+  }
+  *owned = key;
+  *out = md;
+  md = NULL;
+  res.rc = AWSLC_OK;
+out:
+  EVP_MD_CTX_free(md);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_stream_update(EVP_MD_CTX *md, int verify, const uint8_t *p, size_t n) {
+  AWSLC_BEGIN(res);
+  int ok = verify ? EVP_DigestVerifyUpdate(md, p, n) : EVP_DigestSignUpdate(md, p, n);
+  res.rc = ok ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+awslc_res awslc_stream_sign_final(EVP_MD_CTX *md, const awslc_sign_opts *o, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  uint8_t der[AWSLC_MAX_ECDSA_DER];
+  uint8_t *dst = o->p1363 ? der : out;
+  size_t len = o->p1363 ? sizeof(der) : cap;
+  int rc;
+  res.rc = AWSLC_FAIL;
+  AWSLC_SERVICE(res, rc, EVP_DigestSignFinal(md, dst, &len));
+  if (rc != 1 || (o->p1363 && !der_to_p1363(der, len, o->coord, out, cap, &len))) {
+    res.approved = 0;
+    goto out;
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  AWSLC_END(res);
+}
+
+awslc_res awslc_stream_verify_final(EVP_MD_CTX *md, const awslc_sign_opts *o, const uint8_t *sig, size_t siglen) {
+  AWSLC_BEGIN(res);
+  uint8_t *der = NULL;
+  size_t derlen = 0;
+  res.rc = AWSLC_VERIFY_FAIL;
+  if (o->p1363) {
+    if (!p1363_to_der(sig, siglen, o->coord, &der, &derlen)) {
+      goto out;
+    }
+    sig = der;
+    siglen = derlen;
+  }
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_DigestVerifyFinal(md, sig, siglen));
+  res.rc = rc == 1 ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+out:
+  OPENSSL_free(der);
+  AWSLC_END(res);
+}
+
+void awslc_stream_free(EVP_MD_CTX *md, EVP_PKEY *owned) {
+  EVP_MD_CTX_free(md);
+  EVP_PKEY_free(owned);
+}

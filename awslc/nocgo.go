@@ -190,3 +190,39 @@ func (k *Key) SignDigest(digest []byte, opts *SignOptions) ([]byte, error) {
 
 // VerifyDigest returns ErrUnavailable.
 func (k *Key) VerifyDigest(digest, sig []byte, opts *SignOptions) error { return ErrUnavailable }
+
+// Signer is unavailable in a build without cgo.
+type Signer struct{}
+
+// Verifier is unavailable in a build without cgo.
+type Verifier struct{}
+
+// NewSigner returns ErrUnavailable.
+func NewSigner(k *Key, opts *SignOptions) (*Signer, error) { return nil, ErrUnavailable }
+
+// NewVerifier returns ErrUnavailable.
+func NewVerifier(k *Key, opts *SignOptions) (*Verifier, error) { return nil, ErrUnavailable }
+
+// Name returns ErrUnavailable.
+func (s *Signer) Name() (KeyAlgorithm, error) { return 0, ErrUnavailable }
+
+// Write returns ErrUnavailable.
+func (s *Signer) Write(p []byte) (int, error) { return 0, ErrUnavailable }
+
+// Sign returns ErrUnavailable.
+func (s *Signer) Sign() ([]byte, error) { return nil, ErrUnavailable }
+
+// Close returns nil.
+func (s *Signer) Close() error { return nil }
+
+// Name returns ErrUnavailable.
+func (v *Verifier) Name() (KeyAlgorithm, error) { return 0, ErrUnavailable }
+
+// Write returns ErrUnavailable.
+func (v *Verifier) Write(p []byte) (int, error) { return 0, ErrUnavailable }
+
+// Verify returns ErrUnavailable.
+func (v *Verifier) Verify(sig []byte) error { return ErrUnavailable }
+
+// Close returns nil.
+func (v *Verifier) Close() error { return nil }

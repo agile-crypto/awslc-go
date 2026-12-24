@@ -250,4 +250,22 @@ awslc_res awslc_sign_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8
 awslc_res awslc_verify_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n,
                               const uint8_t *sig, size_t siglen);
 
+// ---- Streaming Signer and Verifier (signer.go) ----
+
+// awslc_stream_new makes an EVP_MD_CTX for EVP_DigestSignUpdate/Final (verify = 0) or
+// EVP_DigestVerifyUpdate/Final (verify = 1) with key and the options, and takes its own reference on key
+// (*owned), released by awslc_stream_free, so the stream outlives a Close of the Key. RSA and EC keys only.
+// Class passthrough (object setup).
+awslc_res awslc_stream_new(EVP_PKEY *key, const awslc_sign_opts *o, int verify, EVP_MD_CTX **out, EVP_PKEY **owned);
+
+// awslc_stream_update feeds n bytes. Class passthrough: hashing the message is not the signature service.
+awslc_res awslc_stream_update(EVP_MD_CTX *md, int verify, const uint8_t *p, size_t n);
+
+// The finals, class service: the bracket holds EVP_DigestSignFinal or EVP_DigestVerifyFinal only.
+awslc_res awslc_stream_sign_final(EVP_MD_CTX *md, const awslc_sign_opts *o, uint8_t *out, size_t cap);
+awslc_res awslc_stream_verify_final(EVP_MD_CTX *md, const awslc_sign_opts *o, const uint8_t *sig, size_t siglen);
+
+// awslc_stream_free frees the context and drops the stream's reference on the key.
+void awslc_stream_free(EVP_MD_CTX *md, EVP_PKEY *owned);
+
 #endif  // AWSLC_GO_SHIM_H
