@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -198,7 +199,8 @@ func TestMACSumDoesNotChangeState(t *testing.T) {
 
 // TestMACRejectsBadParams checks that NewMAC validates in Go: the wrong field for the algorithm, an XOF or
 // unknown digest, a non-CBC or unknown cipher, a CMAC key of the wrong size, an unknown MAC (no KMAC or GMAC
-// exists in AWS-LC); and ErrClosed after Close and on a closed Context.
+// exists in AWS-LC), an HMAC key over 64 MiB (maxMACKeyLen) with exactly 64 MiB taken; and, after Close,
+// Write returning ErrClosed and Sum and Reset latching it for Err, and NewMAC on a closed Context.
 func TestMACRejectsBadParams(t *testing.T) {
 	k16 := make([]byte, 16)
 	for _, bad := range []struct {
@@ -230,13 +232,45 @@ func TestMACRejectsBadParams(t *testing.T) {
 	}
 	m.Close()
 	m.Close()
+	// Err reports only what Sum or Reset latched, as for Hash: nothing yet, and Write after Close returns
+	// ErrClosed without latching it.
+	if err := m.Err(); err != nil {
+		t.Errorf("Err right after Close = %v; want nil until Sum or Reset runs", err)
+	}
 	if n, err := m.Write([]byte("x")); n != 0 || !errors.Is(err, ErrClosed) {
 		t.Errorf("Write after Close = %d, %v", n, err)
+	}
+	if err := m.Err(); err != nil {
+		t.Errorf("Err after Write after Close = %v; want nil (Write does not latch)", err)
 	}
 	if out := m.Sum([]byte("p")); !bytes.Equal(out, []byte("p")) || !errors.Is(m.Err(), ErrClosed) {
 		t.Errorf("Sum after Close = %x, Err %v", out, m.Err())
 	}
 	m.Reset()
+	// The HMAC key bound (maxMACKeyLen, 64 MiB) at its exact edge: a key of exactly 64 MiB is taken and
+	// matches crypto/hmac; one byte more is refused in Go, with no cgo call.
+	big := make([]byte, maxMACKeyLen+1)
+	for i := range big {
+		big[i] = byte(i)
+	}
+	before := runtime.NumCgoCall()
+	if m, err := Default.NewMAC(HMAC, big, MACParams{Digest: SHA256}); m != nil || err == nil {
+		t.Errorf("NewMAC(HMAC, 64 MiB + 1 key) = %v, %v; want an error", m, err)
+	}
+	if n := runtime.NumCgoCall() - before; n != 0 {
+		t.Errorf("NewMAC(HMAC, 64 MiB + 1 key): %d cgo calls before the refusal; want 0", n)
+	}
+	edge, err := Default.NewMAC(HMAC, big[:maxMACKeyLen], MACParams{Digest: SHA256})
+	if err != nil {
+		t.Fatalf("NewMAC(HMAC, exactly 64 MiB key): %v", err)
+	}
+	edge.Write([]byte("m"))
+	want := hmac.New(sha256.New, big[:maxMACKeyLen])
+	want.Write([]byte("m"))
+	if got := edge.Sum(nil); !bytes.Equal(got, want.Sum(nil)) {
+		t.Errorf("HMAC with a 64 MiB key = %x, crypto/hmac %x", got, want.Sum(nil))
+	}
+	edge.Close()
 	ctx, _ := NewContext(General)
 	ctx.Close()
 	if m, err := ctx.NewMAC(HMAC, k16, MACParams{Digest: SHA256}); m != nil || !errors.Is(err, ErrClosed) {

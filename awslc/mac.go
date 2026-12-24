@@ -196,7 +196,8 @@ func (m *MAC) Reset() {
 	}
 }
 
-// Err returns the first error Write, Sum or Reset latched, or ErrClosed once a method ran after Close.
+// Err returns the first error Write, Sum or Reset latched, or ErrClosed once Sum or Reset ran after Close.
+// Write after Close returns ErrClosed itself and latches nothing.
 func (m *MAC) Err() error {
 	if m == nil {
 		return ErrClosed

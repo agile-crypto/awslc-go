@@ -223,6 +223,19 @@ func TestXOFNotEmpty(t *testing.T) {
 			if out, err := DigestXOF(name, []byte("abc"), maxXOFLen+1); err == nil || out != nil {
 				t.Errorf("DigestXOF(maxXOFLen+1) = %d bytes, %v; want an error", len(out), err)
 			}
+			if out, err := h.SumXOF(maxXOFLen + 1); err == nil || out != nil {
+				t.Errorf("SumXOF(maxXOFLen+1) = %d bytes, %v; want an error", len(out), err)
+			}
+			// The bound's exact edge: exactly 64 MiB is taken, and the first bytes are those of a short call.
+			full, err := DigestXOF(name, []byte("abc"), maxXOFLen)
+			if err != nil || len(full) != maxXOFLen {
+				t.Errorf("DigestXOF(maxXOFLen) = %d bytes, %v; want %d", len(full), err, maxXOFLen)
+			} else if head, _ := DigestXOF(name, []byte("abc"), 64); !bytes.Equal(full[:64], head) {
+				t.Errorf("DigestXOF(maxXOFLen) starts %x; want %x", full[:64], head)
+			}
+			if out, err := h.SumXOF(maxXOFLen); err != nil || !bytes.Equal(out, full) {
+				t.Errorf("SumXOF(maxXOFLen) = %d bytes, %v; want DigestXOF's", len(out), err)
+			}
 			for _, n := range []int{1, 17, 200, 4096} {
 				out, err := DigestXOF(name, []byte("abc"), n)
 				if err != nil || len(out) != n || bytes.Equal(out, make([]byte, n)) {
