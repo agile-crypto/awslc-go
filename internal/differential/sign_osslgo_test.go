@@ -47,6 +47,7 @@ func TestDifferentialSignVerifyWithOsslGo(t *testing.T) {
 		{"RSA-PSS/nil", rsa2048A, rsa2048O, opts{nil, nil}},
 		{"RSA-PSS/SHA-512", rsa2048A, rsa2048O, opts{&awslc.SignOptions{Digest: awslc.SHA512}, &ossl.SignOptions{Digest: ossl.SHA512}}},
 		{"RSA-PSS/salt 20", rsa2048A, rsa2048O, opts{&awslc.SignOptions{PSSSaltLen: 20}, &ossl.SignOptions{PSSSaltLen: 20}}},
+		{"RSA-PSS/max salt", rsa2048A, rsa2048O, opts{&awslc.SignOptions{PSSSaltLen: awslc.PSSSaltLengthMax}, &ossl.SignOptions{PSSSaltLen: ossl.PSSSaltLengthMax}}},
 		{"RSA-PKCS1v15", rsa2048A, rsa2048O, opts{&awslc.SignOptions{Padding: awslc.RSAPKCS1v15}, &ossl.SignOptions{Padding: ossl.RSAPKCS1v15}}},
 		{"ECDSA P-256/nil", ecA(awslc.P256), ecO(ossl.P256), opts{nil, nil}},
 		{"ECDSA P-384/nil", ecA(awslc.P384), ecO(ossl.P384), opts{nil, nil}},
@@ -89,5 +90,38 @@ func TestDifferentialSignVerifyWithOsslGo(t *testing.T) {
 				p.o.Close()
 			}
 		})
+	}
+}
+
+// TestDifferentialPSSSaltLengthMaxRefusals checks that, under PSSSaltLengthMax, awslc and ossl-go refuse
+// the same signatures: one with the default salt (as long as the digest), made by either library, fails
+// Verify under both. Before awslc-go#6's plan finding F4 was fixed, awslc accepted it (RSA_PSS_SALTLEN_AUTO)
+// and ossl-go did not.
+func TestDifferentialPSSSaltLengthMaxRefusals(t *testing.T) {
+	msg := []byte("differential: PSSSaltLengthMax is the exact maximum")
+	genA := func() (*awslc.Key, error) { return awslc.Default.GenerateKey(awslc.RSA, awslc.WithRSABits(2048)) }
+	genO := func() (*ossl.Key, error) { return ossl.Default.GenerateKey(ossl.RSA, ossl.WithRSABits(2048)) }
+	maxA := &awslc.SignOptions{PSSSaltLen: awslc.PSSSaltLengthMax}
+	maxO := &ossl.SignOptions{PSSSaltLen: ossl.PSSSaltLengthMax}
+	for _, dir := range []string{"awslc->ossl-go", "ossl-go->awslc"} {
+		p := pair(t, dir, genA, genO)
+		aSig, err := p.a.Sign(msg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oSig, err := p.o.Sign(msg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, sig := range map[string][]byte{"awslc's": aSig, "ossl-go's": oSig} {
+			if err := p.o.Verify(msg, sig, maxO); !errors.Is(err, ossl.ErrVerification) {
+				t.Errorf("%s: ossl-go Verify(PSSSaltLengthMax) of %s hash-length-salt signature = %v, want ErrVerification", dir, name, err)
+			}
+			if err := p.a.Verify(msg, sig, maxA); !errors.Is(err, awslc.ErrVerification) {
+				t.Errorf("%s: awslc Verify(PSSSaltLengthMax) of %s hash-length-salt signature = %v, want ErrVerification", dir, name, err)
+			}
+		}
+		p.a.Close()
+		p.o.Close()
 	}
 }
