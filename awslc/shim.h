@@ -60,10 +60,10 @@ typedef struct {
 // them, and leaves the queue empty. Called by AWSLC_END only.
 void awslc_drain(awslc_res *res);
 
-// awslc_clear_vector_regs zeroes the vector registers a C call may leave changed (the caller-saved ones). AWS-LC's
-// assembly keeps key material in them and does not clear them on return (ChaCha20-Poly1305 left a key copy
-// there that TestResidueAEADKeyAfterClose found), and the next signal the thread takes writes every
-// register into its signal frame on the signal stack, which is Go heap. Called by AWSLC_END, so every shim
+// awslc_clear_vector_regs zeroes the vector registers a C call may leave changed (the caller-saved ones).
+// AWS-LC's assembly (SHA, AES, ChaCha20) keeps secret material in them and does not clear them on return, and
+// the next signal the thread takes writes every register into its signal frame on the signal stack, which is
+// Go heap: a copy of a key or password that no wipe of a buffer reaches. Called by AWSLC_END, so every shim
 // clears them before it returns.
 void awslc_clear_vector_regs(void);
 
