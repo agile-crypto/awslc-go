@@ -77,4 +77,22 @@
 //
 // SEC1 without curve parameters, which only AWS-LC writes, is rejected, as ossl-go and OpenSSL reject it.
 // Trailing bytes after a DER structure are an error.
+//
+// # Signatures
+//
+// Sign and Verify go through EVP_DigestSign and EVP_DigestVerify, which hash the message themselves, for
+// every key type; ML-DSA signs the message (pure ML-DSA, with an optional context). The defaults are
+// ossl-go's: RSA signs with RSASSA-PSS (salt as long as the digest), and the digest follows the key's
+// security level (SHA2-256 below 192 bits, SHA2-384 at or above). Options a key type cannot honour are
+// errors.
+//
+// SignDigest and VerifyDigest sign a digest the caller computed, without hashing it again, with
+// EVP_PKEY_sign: RSA and EC keys (the digest must be as long as the one SignOptions.Digest names), and
+// Ed25519 keys with Prehash (Ed25519ph over a 64-byte SHA-512 prehash). On an ML-DSA key or a pure Ed25519
+// key they return ErrUnavailable: AWS-LC's EVP_PKEY_sign on ML-DSA signs an external mu, not a digest, so
+// the binding never passes an ML-DSA key to it (checked in Go and again in C).
+//
+// Differences from ossl-go: SignOptions.Deterministic (RFC 6979 ECDSA, deterministic ML-DSA) and
+// Ed25519ctx (a Context on Ed25519 without Prehash) return ErrUnavailable, because AWS-LC's EVP interface
+// offers neither; PSSSaltLengthMax verifies a signature of any salt length; Ed448 is not available.
 package awslc

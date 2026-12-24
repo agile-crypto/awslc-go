@@ -81,7 +81,14 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestParseEncodingForms TestParseRejectsMismatchedPublicKey TestParseRejectsOtherStructure \
 	TestEncodingInteropWithOsslGo TestMLDSAPKCS8Forms TestParseMarshalRoundTrip \
 	TestResidueParsePKCS8 TestResidueMarshalPKCS8 TestResidueParseSEC1 TestResidueMarshalSEC1 \
-	TestResidueOpenSSLFreeWipes
+	TestResidueOpenSSLFreeWipes \
+	TestRSADefaultIsPSS TestDefaultDigestBySecurityLevel \
+	TestSignDigestVerifiesWithStdlib TestSignDigestInteroperatesWithSign TestSignDigestRejectsWrongLength \
+	TestVerifyDigestRejectsWrongDigest TestSignDigestNoDoubleHashEd25519 TestSignDigestRejectsMLDSA \
+	TestDigestShimRejectsMLDSAKeyInC TestPQDSASetParamsRejectsWrongKeyType TestKeyCloseDuringSign \
+	TestSignOptionsRejectsInapplicableOptions TestSignContextLengthLimit TestConcurrentSignVerifyOnSharedKey \
+	TestEd25519RFC8032 TestMLDSAFIPS204KAT TestECDSAP1363 \
+	TestSignDeterministicUnavailable TestSecp256k1Available TestEd448X448Unavailable
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \

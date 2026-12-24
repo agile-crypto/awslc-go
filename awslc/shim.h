@@ -216,4 +216,38 @@ awslc_res awslc_raw_public(const EVP_PKEY *key, uint8_t *out, size_t cap);
 // awslc_key_free is EVP_PKEY_free (Close and the AddCleanup net).
 void awslc_key_free(EVP_PKEY *key);
 
+// ---- Signatures (sign.go) ----
+
+// awslc_sign_opts is a SignOptions checked in Go (checkSignOptions): every field applies to the key type.
+typedef struct {
+  int digest;       // Go DigestName id; 0 for key types that hash internally (Ed25519, ML-DSA)
+  int pss;          // RSA: 1 for RSASSA-PSS, 0 for PKCS#1 v1.5
+  int saltlen;      // RSA-PSS: RSA_PSS_SALTLEN_DIGEST, RSA_PSS_SALTLEN_AUTO or a byte count
+  int mgf1;         // RSA-PSS: Go DigestName id of the MGF1 digest
+  int p1363;        // EC: the signature is r||s, each coord bytes
+  int coord;        // EC: the curve order's byte length
+  int prehash;      // Ed25519: Ed25519ph
+  const uint8_t *context;  // Ed25519ph and ML-DSA: the signing context; NULL for none
+  size_t context_len;
+} awslc_sign_opts;
+
+// Message signing, class service: EVP_DigestSign / EVP_DigestVerify over msg, for every key type (ML-DSA
+// included, R27). Ed25519ph signs SHA-512(msg) through an EVP_PKEY_ED25519PH key built from key before the
+// bracket (F-56). The bracket holds the one EVP_DigestSign or EVP_DigestVerify call. Sign writes into out (cap
+// bytes; res.outlen); a signature that does not verify is rc AWSLC_VERIFY_FAIL.
+awslc_res awslc_sign(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n, uint8_t *out,
+                     size_t cap);
+awslc_res awslc_verify(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n,
+                       const uint8_t *sig, size_t siglen);
+
+// Digest signing, class service: the only shims that call EVP_PKEY_sign or EVP_PKEY_verify. Before the call
+// each checks, in C, that the key's EVP_PKEY_id is RSA, RSA-PSS, EC or EVP_PKEY_ED25519PH, and returns an
+// error with no output for any other key (R27). An Ed25519 key with o->prehash is turned into an
+// EVP_PKEY_ED25519PH key first, before the bracket (F-56); a pure Ed25519 or ML-DSA key never reaches either
+// call.
+awslc_res awslc_sign_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n, uint8_t *out,
+                            size_t cap);
+awslc_res awslc_verify_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n,
+                              const uint8_t *sig, size_t siglen);
+
 #endif  // AWSLC_GO_SHIM_H
