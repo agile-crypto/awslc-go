@@ -27,7 +27,9 @@ const maxXOFLen = 64 << 20
 //
 // A Hash is not for concurrent use, but Close is safe against a method running on another goroutine: it
 // waits for it, and that method or the next one returns ErrClosed. Call Close when finished; a Hash dropped
-// without Close is freed by a cleanup (D-3).
+// without Close is freed by a cleanup (D-3). After Close, every method with an error channel (Write, Sum
+// through Err, SumXOF, Reset, Err) reports ErrClosed; Size, BlockSize, Name and IsXOF have none, touch no C
+// object and keep answering what the Hash was built with, as ossl-go's do.
 type Hash struct {
 	mu      sync.Mutex
 	ctx     *C.EVP_MD_CTX
