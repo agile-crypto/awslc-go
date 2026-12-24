@@ -39,6 +39,20 @@ func TestNoCgoReturnsErrUnavailable(t *testing.T) {
 	}
 }
 
+// TestNoCgoKeysUnavailable: every key constructor returns ErrUnavailable without cgo.
+func TestNoCgoKeysUnavailable(t *testing.T) {
+	if k, err := Default.GenerateKey(Ed25519); k != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("GenerateKey = %v, %v", k, err)
+	}
+	if k, err := Default.ParsePKCS8PrivateKey([]byte{0x30}); k != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("ParsePKCS8PrivateKey = %v, %v", k, err)
+	}
+	var k *Key
+	if _, err := k.MarshalSPKI(); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("MarshalSPKI = %v", err)
+	}
+}
+
 // TestNoCgoDigestReturnsErrUnavailable checks the digest mirrors of the CGO_ENABLED=0 build.
 func TestNoCgoDigestReturnsErrUnavailable(t *testing.T) {
 	if h, err := Default.NewHash(SHA256); h != nil || !errors.Is(err, ErrUnavailable) {

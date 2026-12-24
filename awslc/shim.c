@@ -409,6 +409,805 @@ int awslc_name_info(int kind, int id, int *nid, int *size, const char **sn) {
   return *nid != NID_undef;
 }
 
+// ---- Keys ----
+//
+// Key types and curves are the values of the Go KeyAlgorithm and Curve constants (names.go); key_alg maps an
+// EVP_PKEY back to them. Parse, marshal, export and introspection shims are class passthrough and read no
+// indicator; key generation is class service (D-12).
+
+#include <openssl/bytestring.h>
+#include <openssl/rsa.h>
+
+// The RSA sizes the binding generates and parses (input 4A: AWS-LC does not bound a parsed modulus).
+#define AWSLC_RSA_MIN_BITS 2048
+#define AWSLC_RSA_MAX_BITS 16384
+
+static int curve_id_of_nid(int nid) {
+  switch (nid) {
+    case NID_secp224r1: return 1;
+    case NID_X9_62_prime256v1: return 2;
+    case NID_secp384r1: return 3;
+    case NID_secp521r1: return 4;
+    default: return 0;
+  }
+}
+
+static int mldsa_nid(int alg) {
+  switch (alg) {
+    case 8: return NID_MLDSA44;
+    case 9: return NID_MLDSA65;
+    case 10: return NID_MLDSA87;
+    default: return NID_undef;
+  }
+}
+
+// key_info fills info for key and returns 1 when the binding serves its type (RSA 2048..16384 bits, EC on a
+// supported curve, Ed25519, ML-DSA-44/65/87). For any other key it pushes UNSUPPORTED_ALGORITHM (or
+// INVALID_KEYBITS) and returns 0. info->alg is the Go constant, or 0.
+static int key_info(const EVP_PKEY *key, awslc_key_info *info) {
+  memset(info, 0, sizeof(*info));
+  info->bits = EVP_PKEY_bits(key);
+  info->size = EVP_PKEY_size(key);
+  switch (EVP_PKEY_id(key)) {
+    case EVP_PKEY_RSA: {
+      const RSA *rsa = EVP_PKEY_get0_RSA(key);
+      info->alg = 1;
+      info->priv = rsa != NULL && RSA_get0_d(rsa) != NULL;
+      if (info->bits < AWSLC_RSA_MIN_BITS || info->bits > AWSLC_RSA_MAX_BITS) {
+        OPENSSL_PUT_ERROR(EVP, EVP_R_INVALID_KEYBITS);
+        return 0;
+      }
+      return 1;
+    }
+    case EVP_PKEY_EC: {
+      const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(key);
+      info->alg = 2;
+      info->priv = ec != NULL && EC_KEY_get0_private_key(ec) != NULL;
+      info->curve = ec == NULL ? 0 : curve_id_of_nid(EC_GROUP_get_curve_name(EC_KEY_get0_group(ec)));
+      if (info->curve == 0) {
+        OPENSSL_PUT_ERROR(EC, EC_R_UNKNOWN_GROUP);
+        return 0;
+      }
+      return 1;
+    }
+    case EVP_PKEY_ED25519: {
+      size_t n = 0;
+      info->alg = 3;
+      info->priv = EVP_PKEY_get_raw_private_key(key, NULL, &n) == 1;
+      ERR_clear_error();  // a public key has no private half: not an error here
+      return 1;
+    }
+    case EVP_PKEY_PQDSA: {
+      size_t n = 0;
+      switch (EVP_PKEY_pqdsa_get_type(key)) {
+        case NID_MLDSA44: info->alg = 8; break;
+        case NID_MLDSA65: info->alg = 9; break;
+        case NID_MLDSA87: info->alg = 10; break;
+        default:
+          OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
+          return 0;
+      }
+      info->priv = EVP_PKEY_get_raw_private_key(key, NULL, &n) == 1;
+      ERR_clear_error();
+      return 1;
+    }
+    default:
+      OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
+      return 0;
+  }
+}
+
+// finish_key hands *k to *out when the binding serves it, and frees it otherwise.
+static int finish_key(EVP_PKEY **k, EVP_PKEY **out, awslc_key_info *info) {
+  if (*k == NULL || !key_info(*k, info)) {
+    return 0;
+  }
+  *out = *k;
+  *k = NULL;
+  return 1;
+}
+
+int awslc_pctx_new_id(awslc_pctx *p, int id) {
+  p->id = id;
+  p->ctx = EVP_PKEY_CTX_new_id(id, NULL);
+  return p->ctx != NULL;
+}
+
+int awslc_pctx_new_key(awslc_pctx *p, EVP_PKEY *key) {
+  p->id = EVP_PKEY_id(key);
+  p->ctx = EVP_PKEY_CTX_new(key, NULL);
+  return p->ctx != NULL;
+}
+
+void awslc_pctx_free(awslc_pctx *p) {
+  EVP_PKEY_CTX_free(p->ctx);
+  p->ctx = NULL;
+}
+
+int awslc_pctx_pqdsa_set_params(awslc_pctx *p, int nid) {
+  if (p->ctx == NULL || p->id != EVP_PKEY_PQDSA) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+    return 0;
+  }
+  return EVP_PKEY_CTX_pqdsa_set_params(p->ctx, nid);
+}
+
+awslc_res awslc_key_generate(int alg, int curve, int rsabits, EVP_PKEY **out, awslc_key_info *info) {
+  AWSLC_BEGIN(res);
+  awslc_pctx p = {NULL, 0};
+  EVP_PKEY *k = NULL;
+  int ok = 0;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  switch (alg) {
+    case 1:
+      ok = awslc_pctx_new_id(&p, EVP_PKEY_RSA) && EVP_PKEY_keygen_init(p.ctx) &&
+           rsabits >= AWSLC_RSA_MIN_BITS && rsabits <= AWSLC_RSA_MAX_BITS &&
+           EVP_PKEY_CTX_set_rsa_keygen_bits(p.ctx, rsabits);
+      break;
+    case 2: {
+      const EC_GROUP *g = awslc_curve(curve);
+      ok = g != NULL && awslc_pctx_new_id(&p, EVP_PKEY_EC) && EVP_PKEY_keygen_init(p.ctx) &&
+           EVP_PKEY_CTX_set_ec_paramgen_curve_nid(p.ctx, EC_GROUP_get_curve_name(g));
+      break;
+    }
+    case 3:
+      ok = awslc_pctx_new_id(&p, EVP_PKEY_ED25519) && EVP_PKEY_keygen_init(p.ctx);
+      break;
+    case 8:
+    case 9:
+    case 10:
+      ok = awslc_pctx_new_id(&p, EVP_PKEY_PQDSA) && EVP_PKEY_keygen_init(p.ctx) &&
+           awslc_pctx_pqdsa_set_params(&p, mldsa_nid(alg));
+      break;
+    default:
+      OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
+      break;
+  }
+  if (!ok) {
+    goto out;
+  }
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_PKEY_keygen(p.ctx, &k));
+  if (rc != 1 || !finish_key(&k, out, info)) {
+    goto out;
+  }
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  EVP_PKEY_free(k);
+  awslc_pctx_free(&p);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_parse_pkcs8(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info) {
+  AWSLC_BEGIN(res);
+  CBS cbs;
+  EVP_PKEY *k = NULL;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  CBS_init(&cbs, p, n);
+  k = EVP_parse_private_key(&cbs);  // PKCS#8 only (D-11): never d2i_AutoPrivateKey
+  if (k == NULL) {
+    goto out;
+  }
+  if (CBS_len(&cbs) != 0) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_DECODE_ERROR);  // trailing bytes
+    goto out;
+  }
+  if (finish_key(&k, out, info)) {
+    res.rc = AWSLC_OK;
+  }
+out:
+  EVP_PKEY_free(k);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_parse_sec1(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info) {
+  AWSLC_BEGIN(res);
+  CBS cbs;
+  EC_KEY *ec = NULL;
+  EVP_PKEY *k = NULL;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  CBS_init(&cbs, p, n);
+  // A NULL group: the parameters field is required, so SEC1 without parameters is an error (D-11, F-44).
+  ec = EC_KEY_parse_private_key(&cbs, NULL);
+  if (ec == NULL) {
+    goto out;
+  }
+  if (CBS_len(&cbs) != 0) {
+    OPENSSL_PUT_ERROR(EC, EC_R_DECODE_ERROR);
+    goto out;
+  }
+  k = EVP_PKEY_new();
+  if (k == NULL || !EVP_PKEY_assign_EC_KEY(k, ec)) {
+    goto out;
+  }
+  ec = NULL;  // owned by k
+  if (finish_key(&k, out, info)) {
+    res.rc = AWSLC_OK;
+  }
+out:
+  EC_KEY_free(ec);
+  EVP_PKEY_free(k);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_parse_spki(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info) {
+  AWSLC_BEGIN(res);
+  CBS cbs;
+  EVP_PKEY *k = NULL;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  CBS_init(&cbs, p, n);
+  k = EVP_parse_public_key(&cbs);
+  if (k == NULL) {
+    goto out;
+  }
+  if (CBS_len(&cbs) != 0) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_DECODE_ERROR);
+    goto out;
+  }
+  if (finish_key(&k, out, info)) {
+    res.rc = AWSLC_OK;
+  }
+out:
+  EVP_PKEY_free(k);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_parse_raw_private(int alg, const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY *k = NULL;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  if (alg == 3) {
+    k = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, p, n);
+  } else if (mldsa_nid(alg) != NID_undef) {
+    k = EVP_PKEY_pqdsa_new_raw_private_key(mldsa_nid(alg), p, n);  // the 32-byte seed or the expanded key
+  } else {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
+  }
+  if (finish_key(&k, out, info)) {
+    res.rc = AWSLC_OK;
+  }
+  EVP_PKEY_free(k);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_parse_raw_public(int alg, const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY *k = NULL;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  if (alg == 3) {
+    k = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, p, n);
+  } else if (mldsa_nid(alg) != NID_undef) {
+    k = EVP_PKEY_pqdsa_new_raw_public_key(mldsa_nid(alg), p, n);
+  } else {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
+  }
+  if (finish_key(&k, out, info)) {
+    res.rc = AWSLC_OK;
+  }
+  EVP_PKEY_free(k);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_key_public(const EVP_PKEY *key, EVP_PKEY **out, awslc_key_info *info) {
+  AWSLC_BEGIN(res);
+  CBB cbb;
+  CBS cbs;
+  uint8_t *der = NULL;
+  size_t len = 0;
+  EVP_PKEY *k = NULL;
+  *out = NULL;
+  res.rc = AWSLC_FAIL;
+  CBB_zero(&cbb);
+  if (!CBB_init(&cbb, 4096) || !EVP_marshal_public_key(&cbb, key) || !CBB_finish(&cbb, &der, &len)) {
+    goto out;
+  }
+  CBS_init(&cbs, der, len);
+  k = EVP_parse_public_key(&cbs);
+  if (finish_key(&k, out, info)) {
+    res.rc = AWSLC_OK;
+  }
+out:
+  CBB_cleanup(&cbb);
+  OPENSSL_free(der);
+  EVP_PKEY_free(k);
+  AWSLC_END(res);
+}
+
+// marshal_mldsa writes an ML-DSA private key in the form OpenSSL 3.5 emits by default (Q-4): PKCS#8 whose
+// privateKey OCTET STRING holds SEQUENCE { OCTET STRING seed, OCTET STRING expandedKey }, or, for a key that
+// has no seed (one parsed from the expanded-only form), OCTET STRING expandedKey, as OpenSSL re-emits such a
+// key. The seed and the expanded key are written straight into the CBB's buffer, with no other copy.
+// AWS-LC's own EVP_marshal_private_key writes the seed-only form, which OpenSSL does not emit by default.
+static int marshal_mldsa(CBB *out, const EVP_PKEY *key) {
+  size_t seedlen = 0, privlen = 0;
+  int have_seed = EVP_PKEY_get_private_seed(key, NULL, &seedlen) == 1;
+  ERR_clear_error();
+  if (EVP_PKEY_get_raw_private_key(key, NULL, &privlen) != 1) {
+    return 0;
+  }
+  CBB pkcs8, algorithm, pk, seq, oct;
+  uint8_t *dst;
+  size_t n;
+  if (!CBB_add_asn1(out, &pkcs8, CBS_ASN1_SEQUENCE) || !CBB_add_asn1_uint64(&pkcs8, 0) ||
+      !CBB_add_asn1(&pkcs8, &algorithm, CBS_ASN1_SEQUENCE) ||
+      !OBJ_nid2cbb(&algorithm, EVP_PKEY_pqdsa_get_type(key)) ||
+      !CBB_add_asn1(&pkcs8, &pk, CBS_ASN1_OCTETSTRING)) {
+    return 0;
+  }
+  CBB *inner = &pk;
+  if (have_seed) {
+    if (!CBB_add_asn1(&pk, &seq, CBS_ASN1_SEQUENCE) || !CBB_add_asn1(&seq, &oct, CBS_ASN1_OCTETSTRING) ||
+        !CBB_add_space(&oct, &dst, seedlen)) {
+      return 0;
+    }
+    n = seedlen;
+    if (EVP_PKEY_get_private_seed(key, dst, &n) != 1 || n != seedlen) {
+      return 0;
+    }
+    inner = &seq;
+  }
+  if (!CBB_add_asn1(inner, &oct, CBS_ASN1_OCTETSTRING) || !CBB_add_space(&oct, &dst, privlen)) {
+    return 0;
+  }
+  n = privlen;
+  if (EVP_PKEY_get_raw_private_key(key, dst, &n) != 1 || n != privlen) {
+    return 0;
+  }
+  return CBB_flush(out);
+}
+
+// marshal finishes one marshaller: the CBB starts large enough for every key the binding serves, so it
+// never grows (a grown CBB is freed by OPENSSL_free, which wipes it in the default allocator, F-06), and its
+// buffer goes to *out for the Go arena. On failure the partial buffer is wiped before it is freed.
+static void marshal_finish(awslc_res *res, CBB *cbb, int ok, uint8_t **out) {
+  size_t len = 0;
+  if (ok && CBB_finish(cbb, out, &len)) {
+    res->outlen = len;
+    res->rc = AWSLC_OK;
+    return;
+  }
+  *out = NULL;
+  res->rc = AWSLC_FAIL;
+  // CBB_cleanup frees without a wipe; the CBB is a base one, whose buffer is cbb->u.base.buf.
+  if (cbb->is_child == 0 && cbb->u.base.buf != NULL) {
+    OPENSSL_cleanse(cbb->u.base.buf, cbb->u.base.cap);
+  }
+  CBB_cleanup(cbb);
+}
+
+#define AWSLC_MARSHAL_CAP 12288  // > PKCS#8 of RSA-16384 (about 9.4 KiB) and of ML-DSA-87 (4962 bytes)
+
+awslc_res awslc_marshal_pkcs8(const EVP_PKEY *key, uint8_t **out) {
+  AWSLC_BEGIN(res);
+  CBB cbb;
+  int ok = CBB_init(&cbb, AWSLC_MARSHAL_CAP);
+  if (ok) {
+    ok = EVP_PKEY_id(key) == EVP_PKEY_PQDSA ? marshal_mldsa(&cbb, key) : EVP_marshal_private_key(&cbb, key);
+  }
+  marshal_finish(&res, &cbb, ok, out);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_marshal_sec1(const EVP_PKEY *key, uint8_t **out) {
+  AWSLC_BEGIN(res);
+  CBB cbb;
+  const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(key);
+  int ok = CBB_init(&cbb, AWSLC_MARSHAL_CAP);
+  // The key's own encoding flags and no others (D-11): a key keeps the form it was generated or parsed in.
+  ok = ok && ec != NULL && EC_KEY_marshal_private_key(&cbb, ec, EC_KEY_get_enc_flags(ec));
+  marshal_finish(&res, &cbb, ok, out);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_marshal_spki(const EVP_PKEY *key, uint8_t **out) {
+  AWSLC_BEGIN(res);
+  CBB cbb;
+  int ok = CBB_init(&cbb, AWSLC_MARSHAL_CAP) && EVP_marshal_public_key(&cbb, key);
+  marshal_finish(&res, &cbb, ok, out);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_raw_private(const EVP_PKEY *key, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  size_t n = cap;
+  res.rc = AWSLC_FAIL;
+  if (EVP_PKEY_get_raw_private_key(key, out, &n) == 1) {
+    res.outlen = n;
+    res.rc = AWSLC_OK;
+  }
+  AWSLC_END(res);
+}
+
+awslc_res awslc_raw_public(const EVP_PKEY *key, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  size_t n = cap;
+  res.rc = AWSLC_FAIL;
+  if (EVP_PKEY_get_raw_public_key(key, out, &n) == 1) {
+    res.outlen = n;
+    res.rc = AWSLC_OK;
+  }
+  AWSLC_END(res);
+}
+
+void awslc_key_free(EVP_PKEY *key) { EVP_PKEY_free(key); }
+
+// ---- Signatures ----
+//
+// Every shim here is class service: its bracket (AWSLC_SERVICE) holds the one EVP_DigestSign,
+// EVP_DigestVerify, EVP_PKEY_sign or EVP_PKEY_verify call, and nothing that parses or builds a key runs
+// inside it (F-56). Options were checked in Go (checkSignOptions); the shims apply them.
+
+#include <openssl/ecdsa.h>
+
+// The largest DER ECDSA signature (P-521): SEQUENCE { INTEGER r, INTEGER s }, 66-byte coordinates.
+#define AWSLC_MAX_ECDSA_DER 141
+
+// ph_key builds the EVP_PKEY_ED25519PH key an Ed25519 key signs (private) or verifies (public) with. The raw
+// key passes through a stack buffer that is wiped before return. It runs before any bracket: making an
+// Ed25519 key hashes its seed, which moves the indicator (F-56).
+static EVP_PKEY *ph_key(const EVP_PKEY *key, int private) {
+  uint8_t raw[32];
+  size_t n = sizeof(raw);
+  EVP_PKEY *ph = NULL;
+  int ok = private ? EVP_PKEY_get_raw_private_key(key, raw, &n) : EVP_PKEY_get_raw_public_key(key, raw, &n);
+  if (ok && n == sizeof(raw)) {
+    ph = private ? EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519PH, NULL, raw, n)
+                 : EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519PH, NULL, raw, n);
+  }
+  OPENSSL_cleanse(raw, sizeof(raw));
+  return ph;
+}
+
+// apply_sign_opts sets the RSA padding, PSS salt and MGF1 digest, and the signing context, on a sign or
+// verify ctx. The digest itself is set by the caller (EVP_DigestSignInit or EVP_PKEY_CTX_set_signature_md).
+static int apply_sign_opts(EVP_PKEY_CTX *pctx, int id, const awslc_sign_opts *o) {
+  if (id == EVP_PKEY_RSA || id == EVP_PKEY_RSA_PSS) {
+    if (!o->pss) {
+      return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING);
+    }
+    const EVP_MD *mgf1 = awslc_digest(o->mgf1 != 0 ? o->mgf1 : o->digest);
+    return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) &&
+           EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, o->saltlen) && mgf1 != NULL &&
+           EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, mgf1);
+  }
+  if (o->context != NULL && (id == EVP_PKEY_ED25519PH || id == EVP_PKEY_PQDSA)) {
+    return EVP_PKEY_CTX_set1_signature_context_string(pctx, o->context, o->context_len);
+  }
+  return 1;
+}
+
+// der_to_p1363 writes the DER ECDSA signature der as r||s, each coord bytes, into out (cap bytes).
+static int der_to_p1363(const uint8_t *der, size_t n, int coord, uint8_t *out, size_t cap, size_t *outlen) {
+  ECDSA_SIG *s = ECDSA_SIG_from_bytes(der, n);
+  const BIGNUM *r = NULL, *ss = NULL;
+  int ok = 0;
+  if (s != NULL && coord > 0 && cap >= 2 * (size_t)coord) {
+    ECDSA_SIG_get0(s, &r, &ss);
+    ok = BN_bn2bin_padded(out, coord, r) && BN_bn2bin_padded(out + coord, coord, ss);
+    *outlen = ok ? 2 * (size_t)coord : 0;
+  }
+  ECDSA_SIG_free(s);
+  return ok;
+}
+
+// p1363_to_der turns r||s (2*coord bytes) into a DER signature in a new buffer (*der, *n; OPENSSL_free it).
+// It returns 0 for a signature of the wrong length.
+static int p1363_to_der(const uint8_t *sig, size_t siglen, int coord, uint8_t **der, size_t *n) {
+  ECDSA_SIG *s = NULL;
+  BIGNUM *r = NULL, *ss = NULL;
+  int ok = 0;
+  *der = NULL;
+  if (coord <= 0 || siglen != 2 * (size_t)coord) {
+    return 0;
+  }
+  s = ECDSA_SIG_new();
+  r = BN_bin2bn(sig, coord, NULL);
+  ss = BN_bin2bn(sig + coord, coord, NULL);
+  if (s != NULL && r != NULL && ss != NULL && ECDSA_SIG_set0(s, r, ss)) {
+    r = ss = NULL;  // owned by s
+    ok = ECDSA_SIG_to_bytes(der, n, s);
+  }
+  BN_free(r);
+  BN_free(ss);
+  ECDSA_SIG_free(s);
+  return ok;
+}
+
+// sign_init sets up md for EVP_DigestSign (verify = 0) or EVP_DigestVerify (verify = 1) with key, or with the
+// Ed25519ph key it builds into *ph.
+static int sign_init(EVP_MD_CTX *md, EVP_PKEY *key, const awslc_sign_opts *o, int verify, EVP_PKEY **ph) {
+  EVP_PKEY *k = key;
+  const EVP_MD *dg = o->digest != 0 ? awslc_digest(o->digest) : NULL;
+  if (o->prehash) {
+    if (EVP_PKEY_id(key) != EVP_PKEY_ED25519 || (*ph = ph_key(key, !verify)) == NULL) {
+      OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+      return 0;
+    }
+    k = *ph;
+    dg = EVP_sha512();
+  }
+  EVP_PKEY_CTX *pctx = NULL;
+  int ok = verify ? EVP_DigestVerifyInit(md, &pctx, dg, NULL, k) : EVP_DigestSignInit(md, &pctx, dg, NULL, k);
+  return ok && apply_sign_opts(pctx, EVP_PKEY_id(k), o);
+}
+
+awslc_res awslc_sign(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n, uint8_t *out,
+                     size_t cap) {
+  AWSLC_BEGIN(res);
+  EVP_MD_CTX md;
+  EVP_PKEY *ph = NULL;
+  uint8_t der[AWSLC_MAX_ECDSA_DER];
+  EVP_MD_CTX_init(&md);
+  res.rc = AWSLC_FAIL;
+  if (!sign_init(&md, key, o, 0, &ph)) {
+    goto out;
+  }
+  uint8_t *dst = o->p1363 ? der : out;
+  size_t len = o->p1363 ? sizeof(der) : cap;
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_DigestSign(&md, dst, &len, msg, n));
+  if (rc != 1) {
+    goto out;
+  }
+  if (o->p1363) {
+    if (!der_to_p1363(der, len, o->coord, out, cap, &len)) {
+      goto out;
+    }
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  EVP_MD_CTX_cleanup(&md);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_verify(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n,
+                       const uint8_t *sig, size_t siglen) {
+  AWSLC_BEGIN(res);
+  EVP_MD_CTX md;
+  EVP_PKEY *ph = NULL;
+  uint8_t *der = NULL;
+  size_t derlen = 0;
+  EVP_MD_CTX_init(&md);
+  res.rc = AWSLC_FAIL;
+  if (o->p1363) {
+    if (!p1363_to_der(sig, siglen, o->coord, &der, &derlen)) {
+      res.rc = AWSLC_VERIFY_FAIL;  // a malformed signature is a rejection
+      goto out;
+    }
+    sig = der;
+    siglen = derlen;
+  }
+  if (!sign_init(&md, key, o, 1, &ph)) {
+    goto out;
+  }
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_DigestVerify(&md, sig, siglen, msg, n));
+  res.rc = rc == 1 ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  OPENSSL_free(der);
+  EVP_MD_CTX_cleanup(&md);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+// digest_key_ok is the C half of R27: the digest shims sign or verify only with RSA, RSA-PSS, EC and
+// Ed25519ph keys. An ML-DSA key (EVP_PKEY_sign there signs an external mu, F-57) or a pure Ed25519 key never
+// reaches EVP_PKEY_sign or EVP_PKEY_verify.
+static int digest_key_ok(const EVP_PKEY *k) {
+  switch (EVP_PKEY_id(k)) {
+    case EVP_PKEY_RSA:
+    case EVP_PKEY_RSA_PSS:
+    case EVP_PKEY_EC:
+    case EVP_PKEY_ED25519PH:
+      return 1;
+    default:
+      OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+      return 0;
+  }
+}
+
+// digest_init makes the EVP_PKEY_sign (verify = 0) or EVP_PKEY_verify (verify = 1) ctx for a digest of n
+// bytes, with the Ed25519ph key it builds into *ph. It returns NULL, having pushed an error, for a key the
+// digest shims do not serve.
+static EVP_PKEY_CTX *digest_init(EVP_PKEY *key, const awslc_sign_opts *o, size_t n, int verify, EVP_PKEY **ph) {
+  EVP_PKEY *k = key;
+  if (o->prehash && EVP_PKEY_id(key) == EVP_PKEY_ED25519) {
+    if ((*ph = ph_key(key, !verify)) == NULL) {
+      return NULL;
+    }
+    k = *ph;
+  }
+  if (!digest_key_ok(k)) {
+    return NULL;
+  }
+  EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new(k, NULL);
+  int id = EVP_PKEY_id(k);
+  int ok = pctx != NULL && (verify ? EVP_PKEY_verify_init(pctx) : EVP_PKEY_sign_init(pctx));
+  if (ok && (id == EVP_PKEY_RSA || id == EVP_PKEY_RSA_PSS || id == EVP_PKEY_EC)) {
+    const EVP_MD *dg = awslc_digest(o->digest);
+    ok = dg != NULL && EVP_MD_size(dg) == n && EVP_PKEY_CTX_set_signature_md(pctx, dg);
+    if (dg != NULL && EVP_MD_size(dg) != n) {
+      OPENSSL_PUT_ERROR(EVP, EVP_R_INVALID_BUFFER_SIZE);
+    }
+  } else if (ok && id == EVP_PKEY_ED25519PH && n != 64) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_INVALID_BUFFER_SIZE);
+    ok = 0;
+  }
+  // No other key type gets here: digest_key_ok above is the only thing between it and EVP_PKEY_sign.
+  if (!ok || !apply_sign_opts(pctx, id, o)) {
+    EVP_PKEY_CTX_free(pctx);
+    return NULL;
+  }
+  return pctx;
+}
+
+awslc_res awslc_sign_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n, uint8_t *out,
+                            size_t cap) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY *ph = NULL;
+  uint8_t der[AWSLC_MAX_ECDSA_DER];
+  res.rc = AWSLC_FAIL;
+  EVP_PKEY_CTX *pctx = digest_init(key, o, n, 0, &ph);
+  if (pctx == NULL) {
+    goto out;
+  }
+  // The key type is checked once more right at the call (R27), so no edit of digest_init can route another
+  // key type to EVP_PKEY_sign.
+  if (!digest_key_ok(EVP_PKEY_CTX_get0_pkey(pctx))) {
+    goto out;
+  }
+  uint8_t *dst = o->p1363 ? der : out;
+  size_t len = o->p1363 ? sizeof(der) : cap;
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_PKEY_sign(pctx, dst, &len, dg, n));
+  if (rc != 1) {
+    goto out;
+  }
+  if (o->p1363 && !der_to_p1363(der, len, o->coord, out, cap, &len)) {
+    goto out;
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+    res.outlen = 0;
+  }
+  EVP_PKEY_CTX_free(pctx);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_verify_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n,
+                              const uint8_t *sig, size_t siglen) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY *ph = NULL;
+  uint8_t *der = NULL;
+  size_t derlen = 0;
+  res.rc = AWSLC_FAIL;
+  EVP_PKEY_CTX *pctx = digest_init(key, o, n, 1, &ph);
+  if (pctx == NULL || !digest_key_ok(EVP_PKEY_CTX_get0_pkey(pctx))) {
+    goto out;
+  }
+  if (o->p1363) {
+    if (!p1363_to_der(sig, siglen, o->coord, &der, &derlen)) {
+      res.rc = AWSLC_VERIFY_FAIL;
+      goto out;
+    }
+    sig = der;
+    siglen = derlen;
+  }
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_PKEY_verify(pctx, sig, siglen, dg, n));
+  res.rc = rc == 1 ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  OPENSSL_free(der);
+  EVP_PKEY_CTX_free(pctx);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+// ---- Streaming Signer and Verifier ----
+
+awslc_res awslc_stream_new(EVP_PKEY *key, const awslc_sign_opts *o, int verify, EVP_MD_CTX **out, EVP_PKEY **owned) {
+  AWSLC_BEGIN(res);
+  EVP_MD_CTX *md = NULL;
+  EVP_PKEY *ph = NULL;
+  *out = NULL;
+  *owned = NULL;
+  res.rc = AWSLC_FAIL;
+  int id = EVP_PKEY_id(key);
+  if ((id != EVP_PKEY_RSA && id != EVP_PKEY_EC) || o->prehash) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);  // one-shot key types: Key.Sign
+    goto out;
+  }
+  md = EVP_MD_CTX_new();
+  if (md == NULL || !sign_init(md, key, o, verify, &ph) || !EVP_PKEY_up_ref(key)) {
+    goto out;
+  }
+  *owned = key;
+  *out = md;
+  md = NULL;
+  res.rc = AWSLC_OK;
+out:
+  EVP_MD_CTX_free(md);
+  EVP_PKEY_free(ph);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_stream_update(EVP_MD_CTX *md, int verify, const uint8_t *p, size_t n) {
+  AWSLC_BEGIN(res);
+  int ok = verify ? EVP_DigestVerifyUpdate(md, p, n) : EVP_DigestSignUpdate(md, p, n);
+  res.rc = ok ? AWSLC_OK : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
+awslc_res awslc_stream_sign_final(EVP_MD_CTX *md, const awslc_sign_opts *o, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  uint8_t der[AWSLC_MAX_ECDSA_DER];
+  uint8_t *dst = o->p1363 ? der : out;
+  size_t len = o->p1363 ? sizeof(der) : cap;
+  int rc;
+  res.rc = AWSLC_FAIL;
+  AWSLC_SERVICE(res, rc, EVP_DigestSignFinal(md, dst, &len));
+  if (rc != 1 || (o->p1363 && !der_to_p1363(der, len, o->coord, out, cap, &len))) {
+    res.approved = 0;
+    goto out;
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  AWSLC_END(res);
+}
+
+awslc_res awslc_stream_verify_final(EVP_MD_CTX *md, const awslc_sign_opts *o, const uint8_t *sig, size_t siglen) {
+  AWSLC_BEGIN(res);
+  uint8_t *der = NULL;
+  size_t derlen = 0;
+  res.rc = AWSLC_VERIFY_FAIL;
+  if (o->p1363) {
+    if (!p1363_to_der(sig, siglen, o->coord, &der, &derlen)) {
+      goto out;
+    }
+    sig = der;
+    siglen = derlen;
+  }
+  int rc;
+  AWSLC_SERVICE(res, rc, EVP_DigestVerifyFinal(md, sig, siglen));
+  res.rc = rc == 1 ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+out:
+  OPENSSL_free(der);
+  AWSLC_END(res);
+}
+
+void awslc_stream_free(EVP_MD_CTX *md, EVP_PKEY *owned) {
+  EVP_MD_CTX_free(md);
+  EVP_PKEY_free(owned);
+}
+
 // ---- Digests ----
 
 awslc_res awslc_hash_new(int id, EVP_MD_CTX **out, size_t *size, size_t *block) {
