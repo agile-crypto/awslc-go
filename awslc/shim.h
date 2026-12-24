@@ -359,4 +359,55 @@ awslc_res awslc_sskdf_hmac(int md, const uint8_t *secret, size_t secret_len, con
 awslc_res awslc_kbkdf_ctr_hmac(int md, const uint8_t *secret, size_t secret_len, const uint8_t *info,
                                size_t info_len, uint8_t *out, size_t n);
 
+// ---- AEAD, Cipher, KeyWrap (aead.go, cipher.go, keywrap.go) ----
+//
+// AES-GCM and ChaCha20-Poly1305 run on an EVP_AEAD_CTX that the caller allocates (aead.go puts it in a
+// SecureBuffer, D-6) and awslc_aead_init initialises in place. One context serves concurrent Seal and Open
+// (aead.h's list includes these AEADs; TestAEADConcurrentSealOpen, F-09).
+//
+// AES-CCM (an EVP_CIPHER in AWS-LC, F-18), AES-CBC and AES-CTR keep a keyed template EVP_CIPHER_CTX; each
+// operation copies it onto the stack, sets the nonce or IV, runs, and wipes the copy, so concurrent
+// operations share nothing mutable. A template or copy is wiped by keying it again with zeros, which
+// overwrites its key schedule in place, before AWS-LC frees it.
+//
+// Every decryption writes into the caller's buffer and wipes it on failure; a failure to authenticate or to
+// unpad is AWSLC_VERIFY_FAIL.
+
+awslc_res awslc_aead_init(EVP_AEAD_CTX *ctx, int id, const uint8_t *key, size_t keylen, size_t taglen);
+void awslc_aead_cleanup(EVP_AEAD_CTX *ctx);
+awslc_res awslc_aead_seal(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t cap, const uint8_t *nonce, size_t nlen,
+                          const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen);
+awslc_res awslc_aead_open(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t cap, const uint8_t *nonce, size_t nlen,
+                          const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen);
+
+// awslc_ccm_new returns a template keyed for AES-CCM cipher id. awslc_cipher_ctx_free wipes and frees it.
+awslc_res awslc_ccm_new(int id, const uint8_t *key, size_t keylen, EVP_CIPHER_CTX **out);
+// awslc_ccm_seal writes inlen bytes of ciphertext and then the taglen-byte tag to out.
+awslc_res awslc_ccm_seal(const EVP_CIPHER_CTX *t, size_t taglen, const uint8_t *nonce, size_t nlen,
+                         const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen, uint8_t *out);
+// awslc_ccm_open checks tag (taglen bytes) and writes inlen bytes of plaintext to out.
+awslc_res awslc_ccm_open(const EVP_CIPHER_CTX *t, size_t taglen, const uint8_t *nonce, size_t nlen,
+                         const uint8_t *in, size_t inlen, const uint8_t *tag, const uint8_t *ad, size_t adlen,
+                         uint8_t *out);
+
+// awslc_cipher_new returns the templates of AES-CBC or AES-CTR cipher id: *enc for encryption and, for CBC,
+// whose decryption key schedule differs, *dec for decryption (NULL for CTR). nopad turns PKCS#7 padding off.
+awslc_res awslc_cipher_new(int id, const uint8_t *key, size_t keylen, int nopad, EVP_CIPHER_CTX **enc,
+                           EVP_CIPHER_CTX **dec);
+// awslc_cipher_run encrypts or decrypts inlen bytes under template t and the 16-byte iv into out (inlen plus
+// a block of room when encrypting with padding, inlen when decrypting).
+awslc_res awslc_cipher_run(const EVP_CIPHER_CTX *t, int decrypt, const uint8_t *iv, const uint8_t *in,
+                           size_t inlen, uint8_t *out);
+// awslc_cipher_ctx_free wipes the key schedule of a template and frees it. NULL is a no-op.
+void awslc_cipher_ctx_free(EVP_CIPHER_CTX *t);
+
+// awslc_keywrap_size is the bytes awslc_keywrap_init needs: an encryption and a decryption AES_KEY, each
+// 16-byte aligned.
+size_t awslc_keywrap_size(void);
+// awslc_keywrap_init sets both key schedules of the KEK into ks (awslc_keywrap_size bytes, 16-byte aligned).
+awslc_res awslc_keywrap_init(uint8_t *ks, const uint8_t *kek, size_t keklen);
+// awslc_keywrap_run wraps or unwraps inlen bytes (RFC 3394, or RFC 5649 when padded) into out (cap bytes).
+awslc_res awslc_keywrap_run(const uint8_t *ks, int padded, int wrap, const uint8_t *in, size_t inlen, uint8_t *out,
+                            size_t cap);
+
 #endif  // AWSLC_GO_SHIM_H

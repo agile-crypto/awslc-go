@@ -85,3 +85,20 @@ func TestNoCgoMACKDFReturnErrUnavailable(t *testing.T) {
 		}
 	}
 }
+
+// TestNoCgoSymmetricReturnsErrUnavailable checks the AEAD, Cipher and KeyWrap mirrors of the CGO_ENABLED=0
+// build.
+func TestNoCgoSymmetricReturnsErrUnavailable(t *testing.T) {
+	if a, err := Default.NewAEAD(AES256GCM, make([]byte, 32), WithIVSize(12), WithTagSize(16)); a != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("NewAEAD = %v, %v", a, err)
+	}
+	if x, err := Default.NewCipher(AES256CBC, make([]byte, 32), WithPadding(PaddingNone)); x != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("NewCipher = %v, %v", x, err)
+	}
+	if w, err := Default.NewKeyWrap(make([]byte, 32), true); w != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("NewKeyWrap = %v, %v", w, err)
+	}
+	if PaddingPKCS7.String() != "PKCS#7" || PaddingNone.String() != "none" || PaddingScheme(7).String() != "PaddingScheme(7)" {
+		t.Errorf("padding names %q %q %q", PaddingPKCS7, PaddingNone, PaddingScheme(7))
+	}
+}

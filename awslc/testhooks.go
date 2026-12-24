@@ -11,6 +11,7 @@ package awslc
 #include <stdio.h>
 #include <string.h>
 #include <openssl/err.h>
+#include <openssl/aes.h>
 #include <openssl/mem.h>
 #include "shim.h"
 
@@ -176,6 +177,16 @@ static int awslc_test_vregs_after_shim(const uint8_t *p, uint8_t *dump) {
 static void awslc_test_vregs_no_clear(const uint8_t *p, uint8_t *dump) {
   test_load_vregs(p);
   test_store_vregs(dump);
+}
+
+// awslc_test_kwp_ref wraps in with AES_wrap_key_padded under a 32-byte KEK: AWS-LC's own RFC 5649 wrap,
+// the reference TestKeyWrapPaddedMatchesAWSLC compares the shim's KWP Wrap with. Tests only.
+static int awslc_test_kwp_ref(const uint8_t *kek, const uint8_t *in, size_t inlen, uint8_t *out, size_t cap,
+                              size_t *outlen) {
+  AES_KEY k;
+  int ok = AES_set_encrypt_key(kek, 256, &k) == 0 && AES_wrap_key_padded(&k, out, outlen, cap, in, inlen);
+  OPENSSL_cleanse(&k, sizeof(k));
+  return ok;
 }
 
 // ---- Lazy binding ----
@@ -582,6 +593,17 @@ func testVectorRegsDump(secret []byte, shim bool) ([]byte, bool, func()) {
 		C.awslc_cleanse(unsafe.Pointer(d), 128)
 		C.free(unsafe.Pointer(d))
 	}
+}
+
+// testKWPWrapAWSLC wraps in (1 byte or more) under the 32-byte kek with AWS-LC's AES_wrap_key_padded.
+func testKWPWrapAWSLC(kek, in []byte) []byte {
+	out := make([]byte, (len(in)+7)/8*8+8)
+	var n C.size_t
+	if C.awslc_test_kwp_ref((*C.uint8_t)(unsafe.Pointer(&kek[0])), (*C.uint8_t)(unsafe.Pointer(&in[0])),
+		C.size_t(len(in)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)), &n) != 1 {
+		return nil
+	}
+	return out[:n]
 }
 
 // testSecureLive returns the balance counter: SecureBuffers made and not released.
