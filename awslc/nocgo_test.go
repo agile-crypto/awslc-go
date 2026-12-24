@@ -38,3 +38,17 @@ func TestNoCgoReturnsErrUnavailable(t *testing.T) {
 		t.Errorf("ParseDigestName = %v, %v", d, err)
 	}
 }
+
+// TestNoCgoKeysUnavailable: every key constructor returns ErrUnavailable without cgo.
+func TestNoCgoKeysUnavailable(t *testing.T) {
+	if k, err := Default.GenerateKey(Ed25519); k != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("GenerateKey = %v, %v", k, err)
+	}
+	if k, err := Default.ParsePKCS8PrivateKey([]byte{0x30}); k != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("ParsePKCS8PrivateKey = %v, %v", k, err)
+	}
+	var k *Key
+	if _, err := k.MarshalSPKI(); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("MarshalSPKI = %v", err)
+	}
+}

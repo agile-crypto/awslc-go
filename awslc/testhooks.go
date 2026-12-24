@@ -183,6 +183,53 @@ static awslc_res awslc_test_result(int rc, int lib, int reason) {
 static void awslc_test_strerror(int e, char *buf, size_t n) {
   snprintf(buf, n, "%s", strerror(e));
 }
+
+// ---- Keys ----
+
+#include <openssl/bytestring.h>
+#include <openssl/evp.h>
+
+// awslc_test_i2d_private writes i2d_PrivateKey(key) (SEC1 for an EC key) into out (cap bytes) and returns
+// its length, or -1. It is the reference F-55 compares MarshalSEC1 with.
+static int awslc_test_i2d_private(const EVP_PKEY *key, uint8_t *out, size_t cap) {
+  uint8_t *der = NULL;
+  int n = i2d_PrivateKey(key, &der);
+  ERR_clear_error();
+  if (n < 0 || (size_t)n > cap) {
+    OPENSSL_free(der);
+    return -1;
+  }
+  memcpy(out, der, (size_t)n);
+  OPENSSL_free(der);
+  return n;
+}
+
+// awslc_test_native_pkcs8 writes AWS-LC's own EVP_marshal_private_key output into out (cap bytes) and
+// returns its length, or -1: for ML-DSA the form MarshalPKCS8 does not emit (F-20).
+static int awslc_test_native_pkcs8(const EVP_PKEY *key, uint8_t *out, size_t cap) {
+  CBB cbb;
+  uint8_t *der = NULL;
+  size_t n = 0;
+  int ret = -1;
+  if (CBB_init(&cbb, 0) && EVP_marshal_private_key(&cbb, key) && CBB_finish(&cbb, &der, &n) && n <= cap) {
+    memcpy(out, der, n);
+    ret = (int)n;
+  } else {
+    CBB_cleanup(&cbb);
+  }
+  OPENSSL_free(der);
+  ERR_clear_error();
+  return ret;
+}
+
+// awslc_test_plant_openssl_free copies n bytes into an OPENSSL_malloc'd buffer, a byte at a time (no vector
+// register keeps them), and frees it with OPENSSL_free only: the F-06 probe.
+static void awslc_test_plant_openssl_free(const uint8_t *src, size_t n) {
+  volatile uint8_t *p = OPENSSL_malloc(n);
+  if (p == NULL) abort();
+  for (size_t i = 0; i < n; i++) p[i] = src[i];
+  OPENSSL_free((void *)p);
+}
 */
 import "C"
 
@@ -364,4 +411,37 @@ func testNameInfo(kind, id int) (nid, size int, sn string, ok bool) {
 		sn = C.GoString(p)
 	}
 	return int(n), int(s), sn, ok
+}
+
+// testKeyBytes runs a C hook that writes up to 16 KiB about k and returns what it wrote, or nil.
+func testKeyBytes(k *Key, f func(p *C.EVP_PKEY, out *C.uint8_t, cap C.size_t) C.int) []byte {
+	buf := make([]byte, 16384)
+	var n C.int
+	if err := k.use(func(p *C.EVP_PKEY) error {
+		n = f(p, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+		return nil
+	}); err != nil || n < 0 {
+		return nil
+	}
+	return buf[:n]
+}
+
+// testI2DPrivateKey returns i2d_PrivateKey of k: SEC1 for an EC key (the F-55 reference).
+func testI2DPrivateKey(k *Key) []byte {
+	return testKeyBytes(k, func(p *C.EVP_PKEY, out *C.uint8_t, cap C.size_t) C.int {
+		return C.awslc_test_i2d_private(p, out, cap)
+	})
+}
+
+// testNativePKCS8 returns AWS-LC's own EVP_marshal_private_key output for k (F-20).
+func testNativePKCS8(k *Key) []byte {
+	return testKeyBytes(k, func(p *C.EVP_PKEY, out *C.uint8_t, cap C.size_t) C.int {
+		return C.awslc_test_native_pkcs8(p, out, cap)
+	})
+}
+
+// testPlantOpenSSLFree copies secret into an OPENSSL_malloc'd buffer, a byte at a time, and frees it with
+// OPENSSL_free and nothing else: whether AWS-LC's own free wipes it is F-06.
+func testPlantOpenSSLFree(secret []byte) {
+	C.awslc_test_plant_openssl_free((*C.uint8_t)(unsafe.Pointer(&secret[0])), C.size_t(len(secret)))
 }
