@@ -96,7 +96,7 @@
 //
 // Differences from ossl-go: SignOptions.Deterministic (RFC 6979 ECDSA, deterministic ML-DSA) and
 // Ed25519ctx (a Context on Ed25519 without Prehash) return ErrUnavailable, because AWS-LC's EVP interface
-// offers neither; PSSSaltLengthMax verifies a signature of any salt length; Ed448 is not available.
+// offers neither; Ed448 is not available.
 //
 // NewSigner and NewVerifier stream a message for RSA and EC keys; Ed25519 and ML-DSA sign in one pass and
 // refuse a stream, as in ossl-go. A Signer or Verifier holds its own reference to the key and keeps working

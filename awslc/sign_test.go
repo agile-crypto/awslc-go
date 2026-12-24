@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -278,8 +279,8 @@ func TestRSAPSSOptions(t *testing.T) {
 	if err := k.Verify(msg, sig, &SignOptions{PSSSaltLen: 32}); !errors.Is(err, ErrVerification) {
 		t.Errorf("a 20-byte-salt signature verified as 32: %v", err)
 	}
-	if err := k.Verify(msg, sig, &SignOptions{PSSSaltLen: PSSSaltLengthMax}); err != nil {
-		t.Errorf("PSSSaltLengthMax does not verify any salt length: %v", err)
+	if err := k.Verify(msg, sig, &SignOptions{PSSSaltLen: PSSSaltLengthMax}); !errors.Is(err, ErrVerification) {
+		t.Errorf("a 20-byte-salt signature verified under PSSSaltLengthMax: %v", err)
 	}
 	// MGF1 with SHA-1 while hashing with SHA-256: the standard library cannot express it, so it is checked
 	// by its own round trip and by failing with MGF1 = the digest.
@@ -632,5 +633,75 @@ func TestPSSSaltLenBounds(t *testing.T) {
 	}
 	if _, err := k.Sign(msg, &SignOptions{Digest: SHA512, PSSSaltLen: 190}); err != nil {
 		t.Errorf("Sign(SHA2-512, PSSSaltLen 190): %v", err)
+	}
+}
+
+// TestPSSSaltLengthMaxIsExact checks that PSSSaltLengthMax is the largest salt the key allows with the
+// digest on Verify and VerifyDigest as well as on Sign and SignDigest, as ossl-go's RSA_PSS_SALTLEN_MAX is:
+// a signature with any other salt length is refused, so the aws-lc and OpenSSL providers answer the same
+// request the same way (plan finding F4). The signatures under test come from crypto/rsa; the maxima are
+// RFC 8017's emLen - hLen - 2 for RSA-2048: 222 bytes with SHA2-256, 190 with SHA2-512.
+func TestPSSSaltLengthMaxIsExact(t *testing.T) {
+	k := genKey(t, RSA, WithRSABits(2048))
+	pub := stdPublic(t, k).(*rsa.PublicKey)
+	der, err := k.MarshalPKCS8()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := x509.ParsePKCS8PrivateKey(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := []byte("pss max salt")
+	h256, h512 := sha256.Sum256(msg), sha512.Sum512(msg)
+	for _, c := range []struct {
+		h      crypto.Hash
+		d      DigestName
+		max    int
+		digest []byte
+	}{
+		{crypto.SHA256, SHA256, 256 - 32 - 2, h256[:]},
+		{crypto.SHA512, SHA512, 256 - 64 - 2, h512[:]},
+	} {
+		t.Run(c.h.String(), func(t *testing.T) {
+			o := &SignOptions{Digest: c.d, PSSSaltLen: PSSSaltLengthMax}
+			// Not 0: crypto/rsa reads SaltLength 0 as PSSSaltLengthAuto, the maximum.
+			for _, salt := range []int{c.max, c.max - 1, c.h.Size(), 1} {
+				sig, err := rsa.SignPSS(rand.Reader, priv.(*rsa.PrivateKey), c.h, c.digest, &rsa.PSSOptions{SaltLength: salt})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, v := range []struct {
+					name string
+					err  error
+				}{
+					{"Verify", k.Verify(msg, sig, o)},
+					{"VerifyDigest", k.VerifyDigest(c.digest, sig, o)},
+				} {
+					if salt == c.max && v.err != nil {
+						t.Errorf("%s(PSSSaltLengthMax) of a %d-byte-salt signature: %v", v.name, salt, v.err)
+					}
+					if salt != c.max && !errors.Is(v.err, ErrVerification) {
+						t.Errorf("%s(PSSSaltLengthMax) of a %d-byte-salt signature = %v, want ErrVerification (the maximum is %d)",
+							v.name, salt, v.err, c.max)
+					}
+				}
+			}
+			for _, s := range []struct {
+				name string
+				sign func() ([]byte, error)
+			}{
+				{"Sign", func() ([]byte, error) { return k.Sign(msg, o) }},
+				{"SignDigest", func() ([]byte, error) { return k.SignDigest(c.digest, o) }},
+			} {
+				sig, err := s.sign()
+				if err != nil {
+					t.Fatalf("%s(PSSSaltLengthMax): %v", s.name, err)
+				}
+				if err := rsa.VerifyPSS(pub, c.h, c.digest, sig, &rsa.PSSOptions{SaltLength: c.max}); err != nil {
+					t.Errorf("%s(PSSSaltLengthMax) is not a %d-byte salt: %v", s.name, c.max, err)
+				}
+			}
+		})
 	}
 }

@@ -27,9 +27,10 @@ const (
 
 // PSSSaltLength selects the RSA-PSS salt length.
 //
-// The zero value, PSSSaltLengthHash, makes the salt as long as the digest. PSSSaltLengthMax signs with the
-// largest salt the modulus allows and verifies a signature of any salt length (AWS-LC's
-// RSA_PSS_SALTLEN_AUTO). A positive value is an exact salt length in bytes, enforced on Verify too.
+// The zero value, PSSSaltLengthHash, makes the salt as long as the digest. PSSSaltLengthMax is the largest
+// salt the modulus allows with the digest (emLen - hLen - 2), on Sign and on Verify, as in ossl-go: a
+// signature with any other salt length is refused. A positive value is an exact salt length in bytes,
+// enforced on Verify too.
 type PSSSaltLength int
 
 const (
@@ -220,7 +221,9 @@ func (k *Key) signOpts(opts *SignOptions, pin *runtime.Pinner) (SignOptions, C.a
 			}
 			c.saltlen = C.int(o.PSSSaltLen)
 		case o.PSSSaltLen == PSSSaltLengthMax:
-			c.saltlen = C.RSA_PSS_SALTLEN_AUTO
+			// The exact maximum, not RSA_PSS_SALTLEN_AUTO: AUTO also signs with the maximum, but on Verify it
+			// accepts any salt length, where ossl-go (RSA_PSS_SALTLEN_MAX) refuses all but the maximum.
+			c.saltlen = C.int(k.maxPSSSaltLen(o.Digest))
 		default:
 			c.saltlen = C.RSA_PSS_SALTLEN_DIGEST
 		}

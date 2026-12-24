@@ -231,7 +231,7 @@ void awslc_key_free(EVP_PKEY *key);
 typedef struct {
   int digest;       // Go DigestName id; 0 for key types that hash internally (Ed25519, ML-DSA)
   int pss;          // RSA: 1 for RSASSA-PSS, 0 for PKCS#1 v1.5
-  int saltlen;      // RSA-PSS: RSA_PSS_SALTLEN_DIGEST, RSA_PSS_SALTLEN_AUTO or a byte count
+  int saltlen;      // RSA-PSS: RSA_PSS_SALTLEN_DIGEST or an exact byte count (never RSA_PSS_SALTLEN_AUTO)
   int mgf1;         // RSA-PSS: Go DigestName id of the MGF1 digest
   int p1363;        // EC: the signature is r||s, each coord bytes
   int coord;        // EC: the curve order's byte length
