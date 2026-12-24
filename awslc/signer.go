@@ -153,14 +153,21 @@ func (s *stream) close() error {
 	return nil
 }
 
-// Name is the key algorithm of the signer's key.
-func (s *Signer) Name() (KeyAlgorithm, error) {
-	if err := s.stream().lock("Signer"); err != nil {
-		return 0, err
+// name returns the stream's key algorithm in every state but closed: a finalised stream still has one.
+func (s *stream) name() (KeyAlgorithm, error) {
+	if s == nil {
+		return 0, ErrClosed
 	}
-	defer s.s.mu.Unlock()
-	return s.s.alg, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.c.md == nil {
+		return 0, ErrClosed
+	}
+	return s.alg, nil
 }
+
+// Name is the key algorithm of the signer's key, also after Sign; ErrClosed after Close.
+func (s *Signer) Name() (KeyAlgorithm, error) { return s.stream().name() }
 
 // Write adds p to the message.
 func (s *Signer) Write(p []byte) (int, error) { return s.stream().write("Signer", p) }
@@ -191,14 +198,8 @@ func (s *Signer) stream() *stream {
 	return s.s
 }
 
-// Name is the key algorithm of the verifier's key.
-func (v *Verifier) Name() (KeyAlgorithm, error) {
-	if err := v.stream().lock("Verifier"); err != nil {
-		return 0, err
-	}
-	defer v.s.mu.Unlock()
-	return v.s.alg, nil
-}
+// Name is the key algorithm of the verifier's key, also after Verify; ErrClosed after Close.
+func (v *Verifier) Name() (KeyAlgorithm, error) { return v.stream().name() }
 
 // Write adds p to the message.
 func (v *Verifier) Write(p []byte) (int, error) { return v.stream().write("Verifier", p) }

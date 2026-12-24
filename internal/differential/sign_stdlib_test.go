@@ -211,8 +211,64 @@ func TestDifferentialSignVerify(t *testing.T) {
 			if err := v.Verify(ssig); err != nil {
 				t.Errorf("the streamed Verifier rejects the standard library's signature: %v", err)
 			}
+			// The streamed Verifier refuses a changed message, a changed signature and a signature over
+			// another message, with ErrVerification.
+			changedSig := bytes.Clone(ssig)
+			changedSig[len(changedSig)/2] ^= 1
+			for _, bad := range []struct {
+				what     string
+				msg, sig []byte
+			}{
+				{"a changed message", append(bytes.Clone(msg), 1), ssig},
+				{"a message with one bit changed", flipFirst(msg), ssig},
+				{"a changed signature", msg, changedSig},
+				{"a truncated signature", msg, ssig[:len(ssig)-1]},
+				{"awslc's own signature over another message", msg, mustSign(t, k, []byte("another message"), c.opts)},
+			} {
+				bv, err := awslc.NewVerifier(k, c.opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bv.Write(bad.msg[:3])
+				bv.Write(bad.msg[3:])
+				if err := bv.Verify(bad.sig); !errors.Is(err, awslc.ErrVerification) {
+					t.Errorf("the streamed Verifier given %s = %v, want ErrVerification", bad.what, err)
+				}
+				bv.Close()
+			}
+			// Name answers in every state but closed.
+			if n, err := s.Name(); err != nil || n != typ {
+				t.Errorf("Signer.Name after Sign = %v, %v; want %v", n, err, typ)
+			}
+			if n, err := v.Name(); err != nil || n != typ {
+				t.Errorf("Verifier.Name after Verify = %v, %v; want %v", n, err, typ)
+			}
+			s.Close()
+			v.Close()
+			if _, err := s.Name(); !errors.Is(err, awslc.ErrClosed) {
+				t.Errorf("Signer.Name after Close = %v, want ErrClosed", err)
+			}
+			if _, err := v.Name(); !errors.Is(err, awslc.ErrClosed) {
+				t.Errorf("Verifier.Name after Close = %v, want ErrClosed", err)
+			}
 		})
 	}
+}
+
+// flipFirst returns a copy of b with its first bit changed.
+func flipFirst(b []byte) []byte {
+	c := bytes.Clone(b)
+	c[0] ^= 0x80
+	return c
+}
+
+func mustSign(t *testing.T, k *awslc.Key, msg []byte, opts *awslc.SignOptions) []byte {
+	t.Helper()
+	sig, err := k.Sign(msg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sig
 }
 
 // TestSignerOutlivesKeyClose: a Signer and a Verifier hold their own reference to the key, so closing the
