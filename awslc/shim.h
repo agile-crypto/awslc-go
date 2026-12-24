@@ -11,9 +11,10 @@
 // so a goroutine that moves to another thread between calls cannot lose or misattribute an error.
 //
 // A shim of class `service` also reads the FIPS service indicator immediately before and after its one
-// service call and sets `approved` from the two reads; a `passthrough` shim reads no indicator and leaves
-// `approved` 0. Every shim in this file so far is passthrough; the bracket helper and the class table come
-// with the strict gate.
+// service call (AWSLC_SERVICE) and sets `approved` from the two reads; a `passthrough` shim reads no
+// indicator and leaves `approved` 0. Key generation and the sign and verify shims (awslc_sign,
+// awslc_verify, awslc_sign_digest, awslc_verify_digest) are service shims; parse, marshal, export
+// and introspection are passthrough. The class table and the strict gate come with E1-5.
 //
 // Inputs are (pointer, length) pairs over Go memory that holds no Go pointers; outputs are caller-sized Go
 // buffers, resliced in Go to res.outlen.
@@ -28,6 +29,8 @@
 #include <openssl/cipher.h>
 #include <openssl/digest.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/service_indicator.h>
 
 // AWSLC_MAX_ERR is how many queue entries one result carries; more set `truncated`.
 #define AWSLC_MAX_ERR 8
@@ -60,14 +63,36 @@ typedef struct {
 // them, and leaves the queue empty. Called by AWSLC_END only.
 void awslc_drain(awslc_res *res);
 
+// awslc_clear_vector_regs zeroes the vector registers a C call may leave changed (the caller-saved ones).
+// AWS-LC's assembly (SHA, AES, ChaCha20) keeps secret material in them and does not clear them on return, and
+// the next signal the thread takes writes every register into its signal frame on the signal stack, which is
+// Go heap: a copy of a key or password that no wipe of a buffer reaches. Called by AWSLC_END, so every shim
+// clears them before it returns.
+void awslc_clear_vector_regs(void);
+
 #define AWSLC_BEGIN(res)            \
   awslc_res res;                    \
   memset(&(res), 0, sizeof(res));   \
   ERR_clear_error()
 
-#define AWSLC_END(res)  \
-  awslc_drain(&(res));  \
+#define AWSLC_END(res)          \
+  awslc_drain(&(res));          \
+  awslc_clear_vector_regs();    \
   return (res)
+
+// AWSLC_SERVICE(res, lhs, call) is the indicator bracket of a service shim (R11, D-12): it reads the
+// thread's counter immediately before and immediately after the one module call, assigns the call's result
+// to lhs, and sets res.approved only when the counter moved by exactly 1. Nothing else may run between the
+// two reads: no key parse or key construction, which move the counter themselves (F-56). It compares the
+// two reads of this bracket only, never a read with a fixed value (F-66). The module's own
+// CALL_SERVICE_AND_CHECK_APPROVED is never used: it asserts a move of exactly 1 and aborts a debug build.
+#define AWSLC_SERVICE(res, lhs, call)                              \
+  do {                                                             \
+    uint64_t awslc_before_ = FIPS_service_indicator_before_call(); \
+    (lhs) = (call);                                                \
+    uint64_t awslc_after_ = FIPS_service_indicator_after_call();   \
+    (res).approved = awslc_after_ == awslc_before_ + 1;            \
+  } while (0)
 
 // ---- The arena's destructor table (arena.go) ----
 
@@ -141,6 +166,116 @@ int awslc_name_info(int kind, int id, int *nid, int *size, const char **sn);
 const EVP_MD *awslc_digest(int id);
 const EVP_CIPHER *awslc_cipher(int id);
 const EVP_AEAD *awslc_aead(int id);
+
+// ---- Keys (key.go, encode.go) ----
+
+// awslc_key_info is what Go keeps about a key, read in the shim that made it. alg and curve are the values of
+// the Go KeyAlgorithm and Curve constants; alg is 0 for a key type the binding has no constant for.
+typedef struct {
+  int alg;
+  int curve;      // EC only
+  int bits;       // EVP_PKEY_bits
+  int size;       // EVP_PKEY_size: the largest signature
+  int priv;       // 1 when the key holds private material
+} awslc_key_info;
+
+// awslc_pctx is an EVP_PKEY_CTX with the key type it was created for. AWS-LC has no public getter for a
+// ctx's key type, and its typed PQ setters do not check it (F-08), so every key-type ctx is made by
+// awslc_pctx_new_id or awslc_pctx_new_key, which record it, and the setter below checks it (R18).
+typedef struct {
+  EVP_PKEY_CTX *ctx;
+  int id;  // the EVP_PKEY_* type the ctx was created for
+} awslc_pctx;
+
+int awslc_pctx_new_id(awslc_pctx *p, int id);
+int awslc_pctx_new_key(awslc_pctx *p, EVP_PKEY *key);
+void awslc_pctx_free(awslc_pctx *p);
+
+// awslc_pctx_pqdsa_set_params calls EVP_PKEY_CTX_pqdsa_set_params only when p was created for
+// EVP_PKEY_PQDSA; for any other type it pushes EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE, returns 0 and
+// leaves the ctx unchanged (R18).
+int awslc_pctx_pqdsa_set_params(awslc_pctx *p, int nid);
+
+// awslc_key_generate generates a key of the Go KeyAlgorithm alg (with the Go Curve curve for EC, rsabits
+// for RSA). Class service: the bracket holds EVP_PKEY_keygen only.
+awslc_res awslc_key_generate(int alg, int curve, int rsabits, EVP_PKEY **out, awslc_key_info *info);
+
+// Parsers, class passthrough. Each reads the n bytes at p in place (a CBS over the caller's memory, no
+// copy), rejects trailing bytes, and refuses a key type or size the binding does not serve (info->alg says
+// which type it was). On failure *out is NULL.
+awslc_res awslc_parse_pkcs8(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info);
+awslc_res awslc_parse_sec1(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info);
+awslc_res awslc_parse_spki(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info);
+awslc_res awslc_parse_raw_private(int alg, const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info);
+awslc_res awslc_parse_raw_public(int alg, const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info);
+
+// awslc_key_public returns a new public-only key with key's public half (SPKI round trip, in this call).
+awslc_res awslc_key_public(const EVP_PKEY *key, EVP_PKEY **out, awslc_key_info *info);
+
+// Marshallers, class passthrough. On success *out is CBB_finish's buffer (OPENSSL_malloc'd, res.outlen
+// bytes), which the caller owns: Go hands it to its arena, as SECRET for private keys.
+awslc_res awslc_marshal_pkcs8(const EVP_PKEY *key, uint8_t **out);
+awslc_res awslc_marshal_sec1(const EVP_PKEY *key, uint8_t **out);
+awslc_res awslc_marshal_spki(const EVP_PKEY *key, uint8_t **out);
+
+// Raw export, class passthrough: into the caller's cap-byte buffer, res.outlen bytes.
+awslc_res awslc_raw_private(const EVP_PKEY *key, uint8_t *out, size_t cap);
+awslc_res awslc_raw_public(const EVP_PKEY *key, uint8_t *out, size_t cap);
+
+// awslc_key_free is EVP_PKEY_free (Close and the AddCleanup net).
+void awslc_key_free(EVP_PKEY *key);
+
+// ---- Signatures (sign.go) ----
+
+// awslc_sign_opts is a SignOptions checked in Go (checkSignOptions): every field applies to the key type.
+typedef struct {
+  int digest;       // Go DigestName id; 0 for key types that hash internally (Ed25519, ML-DSA)
+  int pss;          // RSA: 1 for RSASSA-PSS, 0 for PKCS#1 v1.5
+  int saltlen;      // RSA-PSS: RSA_PSS_SALTLEN_DIGEST or an exact byte count (never RSA_PSS_SALTLEN_AUTO)
+  int mgf1;         // RSA-PSS: Go DigestName id of the MGF1 digest
+  int p1363;        // EC: the signature is r||s, each coord bytes
+  int coord;        // EC: the curve order's byte length
+  int prehash;      // Ed25519: Ed25519ph
+  const uint8_t *context;  // Ed25519ph and ML-DSA: the signing context; NULL for none
+  size_t context_len;
+} awslc_sign_opts;
+
+// Message signing, class service: EVP_DigestSign / EVP_DigestVerify over msg, for every key type (ML-DSA
+// included, R27). Ed25519ph signs SHA-512(msg) through an EVP_PKEY_ED25519PH key built from key before the
+// bracket (F-56). The bracket holds the one EVP_DigestSign or EVP_DigestVerify call. Sign writes into out (cap
+// bytes; res.outlen); a signature that does not verify is rc AWSLC_VERIFY_FAIL.
+awslc_res awslc_sign(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n, uint8_t *out,
+                     size_t cap);
+awslc_res awslc_verify(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *msg, size_t n,
+                       const uint8_t *sig, size_t siglen);
+
+// Digest signing, class service: the only shims that call EVP_PKEY_sign or EVP_PKEY_verify. Before the call
+// each checks, in C, that the key's EVP_PKEY_id is RSA, RSA-PSS, EC or EVP_PKEY_ED25519PH, and returns an
+// error with no output for any other key (R27). An Ed25519 key with o->prehash is turned into an
+// EVP_PKEY_ED25519PH key first, before the bracket (F-56); a pure Ed25519 or ML-DSA key never reaches either
+// call.
+awslc_res awslc_sign_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n, uint8_t *out,
+                            size_t cap);
+awslc_res awslc_verify_digest(EVP_PKEY *key, const awslc_sign_opts *o, const uint8_t *dg, size_t n,
+                              const uint8_t *sig, size_t siglen);
+
+// ---- Streaming Signer and Verifier (signer.go) ----
+
+// awslc_stream_new makes an EVP_MD_CTX for EVP_DigestSignUpdate/Final (verify = 0) or
+// EVP_DigestVerifyUpdate/Final (verify = 1) with key and the options, and takes its own reference on key
+// (*owned), released by awslc_stream_free, so the stream outlives a Close of the Key. RSA and EC keys only.
+// Class passthrough (object setup).
+awslc_res awslc_stream_new(EVP_PKEY *key, const awslc_sign_opts *o, int verify, EVP_MD_CTX **out, EVP_PKEY **owned);
+
+// awslc_stream_update feeds n bytes. Class passthrough: hashing the message is not the signature service.
+awslc_res awslc_stream_update(EVP_MD_CTX *md, int verify, const uint8_t *p, size_t n);
+
+// The finals, class service: the bracket holds EVP_DigestSignFinal or EVP_DigestVerifyFinal only.
+awslc_res awslc_stream_sign_final(EVP_MD_CTX *md, const awslc_sign_opts *o, uint8_t *out, size_t cap);
+awslc_res awslc_stream_verify_final(EVP_MD_CTX *md, const awslc_sign_opts *o, const uint8_t *sig, size_t siglen);
+
+// awslc_stream_free frees the context and drops the stream's reference on the key.
+void awslc_stream_free(EVP_MD_CTX *md, EVP_PKEY *owned);
 
 // ---- Digests (digest.go) ----
 //

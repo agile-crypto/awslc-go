@@ -147,7 +147,7 @@ func (p *Probe) Count(tb testing.TB) []Hit {
 			}
 			chunk := p.buf[:n]
 			for i := 0; ; {
-				j := bytes.Index(chunk[i:], needle)
+				j := indexNoVector(chunk[i:], needle)
 				if j < 0 {
 					break
 				}
@@ -164,6 +164,50 @@ func (p *Probe) Count(tb testing.TB) []Hit {
 		}
 	}
 	return hits
+}
+
+// indexNoVector is bytes.Index(s, needle) without ever holding the needle in a register. bytes.Index keeps
+// the first 16 bytes of the needle in a vector register for the whole search, and a signal that arrives
+// meanwhile (the Go runtime's own preemption signal) saves every register in a frame on the thread's signal
+// stack, which is Go heap that this scan reads: the scan then found its own needle there, about one run in
+// fifty, at the same offset of the frame every time (TestScannerIgnoresNeedleInSignalFrames). Here one
+// anchor byte of the needle is found with bytes.IndexByte (which broadcasts that one byte into a vector
+// register: not a copy of the pattern), and each candidate is compared a byte at a time, so a register never
+// holds more than one byte of the needle. The anchor is a byte that is rare in memory (not 0x00 or 0xff), so
+// pages of zeros do not make every position a candidate.
+func indexNoVector(s, needle []byte) int {
+	n := len(needle)
+	if len(s) < n {
+		return -1
+	}
+	a := -1
+	for k, b := range needle {
+		if b != 0x00 && b != 0xff {
+			a = k
+			break
+		}
+	}
+	if a < 0 {
+		return bytes.Index(s, needle) // a needle of only 0x00 and 0xff bytes: no pattern the probes make
+	}
+	anchor := needle[a]
+	last := len(s) - n // the last start position
+	for i := a; i <= last+a; {
+		j := bytes.IndexByte(s[i:last+a+1], anchor)
+		if j < 0 {
+			return -1
+		}
+		start := i + j - a
+		k := 0
+		for k < n && s[start+k] == needle[k] {
+			k++
+		}
+		if k == n {
+			return start
+		}
+		i += j + 1
+	}
+	return -1
 }
 
 // childEnv names the test a child process was started for.
