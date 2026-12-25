@@ -1211,3 +1211,45 @@ func TestDeriveLockOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestAsymCgoCalls is the cgo budget of this file's operations (R1): Encrypt and Decrypt without a label,
+// Encapsulate, Decapsulate, DecapsulateInto and Derive are one cgo call each. With a label, OAEP takes three:
+// the label's copy into the arena, the shim, and the arena's free.
+func TestAsymCgoCalls(t *testing.T) {
+	r := genKey(t, RSA)
+	ct := mustEncrypt(t, r, []byte("m"), nil)
+	lct := mustEncrypt(t, r, []byte("m"), &OAEPOptions{Label: []byte("l")})
+	kem := genKey(t, MLKEM768)
+	kct, _, err := kem.Encapsulate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, err := NewSecureBuffer(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+	a, b := genKey(t, EC, WithGroup(P256)), genKey(t, EC, WithGroup(P256))
+	for _, c := range []struct {
+		name string
+		want int64
+		f    func() error
+	}{
+		{"Encrypt", 1, func() error { _, err := r.Encrypt([]byte("m"), nil); return err }},
+		{"Decrypt", 1, func() error { _, err := r.Decrypt(ct, nil); return err }},
+		{"Encrypt with a label", 3, func() error { _, err := r.Encrypt([]byte("m"), &OAEPOptions{Label: []byte("l")}); return err }},
+		{"Decrypt with a label", 3, func() error { _, err := r.Decrypt(lct, &OAEPOptions{Label: []byte("l")}); return err }},
+		{"Encapsulate", 1, func() error { _, _, err := kem.Encapsulate(); return err }},
+		{"Decapsulate", 1, func() error { _, err := kem.Decapsulate(kct); return err }},
+		{"DecapsulateInto", 1, func() error { _, err := kem.DecapsulateInto(kct, sb); return err }},
+		{"Derive", 1, func() error { _, err := a.Derive(b, nil); return err }},
+	} {
+		before := runtime.NumCgoCall()
+		if err := c.f(); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if d := runtime.NumCgoCall() - before; d != c.want {
+			t.Errorf("%s made %d cgo calls, want %d", c.name, d, c.want)
+		}
+	}
+}
