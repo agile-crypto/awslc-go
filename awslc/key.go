@@ -85,19 +85,18 @@ func checkKeyOptions(alg KeyAlgorithm, opts []KeyOption) (rsaBits int, curve Cur
 			return 0, 0, fmt.Errorf("awslc: GenerateKey(EC): unknown curve %v", o.curve)
 		}
 		return 0, o.curve, nil
-	case Ed25519, MLDSA44, MLDSA65, MLDSA87:
+	case Ed25519, MLDSA44, MLDSA65, MLDSA87, X25519, MLKEM512, MLKEM768, MLKEM1024:
 		if o.rsaBitsSet || o.curveSet {
 			return 0, 0, fmt.Errorf("awslc: GenerateKey(%v) takes no options", alg)
 		}
 		return 0, 0, nil
-	case X25519, MLKEM512, MLKEM768, MLKEM1024:
-		return 0, 0, fmt.Errorf("awslc: GenerateKey(%v): %w: key agreement and KEM keys are not served yet", alg, ErrUnavailable)
 	default:
 		return 0, 0, fmt.Errorf("awslc: GenerateKey: unknown key algorithm %v", alg)
 	}
 }
 
-// Key is an asymmetric key: RSA, EC (P-224, P-256, P-384, P-521), Ed25519 or ML-DSA-44/65/87. It owns one
+// Key is an asymmetric key: RSA, EC (P-224, P-256, P-384, P-521), Ed25519, X25519, ML-KEM-512/768/1024 or
+// ML-DSA-44/65/87. It owns one
 // reference to an EVP_PKEY and is safe for concurrent use: every method takes a read lock and checks that
 // the key is open; Close takes the write lock (R9). After Close every method returns ErrClosed.
 //
@@ -151,8 +150,10 @@ func (k *Key) use(f func(p *C.EVP_PKEY) error) error {
 //	Default.GenerateKey(awslc.EC, awslc.WithGroup(awslc.P256))
 //	Default.GenerateKey(awslc.Ed25519)
 //	Default.GenerateKey(awslc.MLDSA65)
+//	Default.GenerateKey(awslc.MLKEM768)
+//	Default.GenerateKey(awslc.X25519)
 //
-// Options a key type cannot honour are errors. X25519 and ML-KEM keys return ErrUnavailable.
+// Options a key type cannot honour are errors.
 func (c *Context) GenerateKey(alg KeyAlgorithm, opts ...KeyOption) (*Key, error) {
 	var k *Key
 	err := c.open(func() error {

@@ -174,8 +174,8 @@ const EVP_AEAD *awslc_aead(int id);
 typedef struct {
   int alg;
   int curve;      // EC only
-  int bits;       // EVP_PKEY_bits
-  int size;       // EVP_PKEY_size: the largest signature
+  int bits;       // EVP_PKEY_bits; for ML-KEM the parameter set's number (512, 768, 1024)
+  int size;       // EVP_PKEY_size: the largest signature; for ML-KEM the ciphertext length
   int priv;       // 1 when the key holds private material
 } awslc_key_info;
 
@@ -195,6 +195,11 @@ void awslc_pctx_free(awslc_pctx *p);
 // EVP_PKEY_PQDSA; for any other type it pushes EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE, returns 0 and
 // leaves the ctx unchanged (R18).
 int awslc_pctx_pqdsa_set_params(awslc_pctx *p, int nid);
+
+// awslc_pctx_kem_set_params calls EVP_PKEY_CTX_kem_set_params only when p was created for EVP_PKEY_KEM; for
+// any other type it pushes EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE, returns 0 and leaves the ctx
+// unchanged (R18: AWS-LC's setter writes the KEM into ctx->data whatever the ctx's type, F-08).
+int awslc_pctx_kem_set_params(awslc_pctx *p, int nid);
 
 // awslc_key_generate generates a key of the Go KeyAlgorithm alg (with the Go Curve curve for EC, rsabits
 // for RSA). Class service: the bracket holds EVP_PKEY_keygen only.
@@ -409,5 +414,35 @@ awslc_res awslc_keywrap_init(uint8_t *ks, const uint8_t *kek, size_t keklen);
 // awslc_keywrap_run wraps or unwraps inlen bytes (RFC 3394, or RFC 5649 when padded) into out (cap bytes).
 awslc_res awslc_keywrap_run(const uint8_t *ks, int padded, int wrap, const uint8_t *in, size_t inlen, uint8_t *out,
                             size_t cap);
+
+// ---- RSA-OAEP, KEM, key agreement (asym.go) ----
+//
+// Each is class service: the bracket holds the one EVP_PKEY_encrypt, EVP_PKEY_decrypt, EVP_PKEY_encapsulate,
+// EVP_PKEY_decapsulate or EVP_PKEY_derive call, and the ctx setup runs before it. Options, key types, the peer
+// and every length were checked in Go (R13). Secrets are written straight into the caller's buffer (Go memory
+// or a SecureBuffer), never into C memory, and the buffer is wiped on failure.
+
+// awslc_oaep encrypts (decrypt = 0) or decrypts inlen bytes at in with RSA-OAEP under digest md and MGF1
+// digest mgf1 (Go DigestName ids) into out (cap bytes, the modulus size); res.outlen is the output length.
+// label (label_len bytes) is NULL for none, or an arena buffer that EVP_PKEY_CTX_set0_rsa_oaep_label takes
+// over: *label_taken is 1 exactly when it did, and the caller then disowns it (R3). A decryption that fails
+// is AWSLC_VERIFY_FAIL with no entries and out wiped (R15).
+awslc_res awslc_oaep(EVP_PKEY *key, int decrypt, int md, int mgf1, uint8_t *label, size_t label_len,
+                     int *label_taken, const uint8_t *in, size_t inlen, uint8_t *out, size_t cap);
+
+// awslc_kem_encapsulate writes a ciphertext to ct (ctcap bytes; res.outlen) and its shared secret to ss
+// (sscap bytes; *sslen) under the public half of key. On failure both buffers are wiped.
+awslc_res awslc_kem_encapsulate(EVP_PKEY *key, uint8_t *ct, size_t ctcap, uint8_t *ss, size_t sscap,
+                                size_t *sslen);
+
+// awslc_kem_decapsulate writes the shared secret of the ctlen-byte ciphertext ct to ss (sscap bytes;
+// res.outlen) and zeroes ss past the secret. A corrupted ciphertext is not an error (FIPS 203 implicit
+// rejection). On failure ss is wiped.
+awslc_res awslc_kem_decapsulate(EVP_PKEY *key, const uint8_t *ct, size_t ctlen, uint8_t *ss, size_t sscap);
+
+// awslc_derive writes the ECDH or X25519 shared secret of key and peer to out (cap bytes; res.outlen).
+// EVP_PKEY_derive_set_peer checks that the peer's type and curve match; Go has checked it already. On failure
+// out is wiped.
+awslc_res awslc_derive(EVP_PKEY *key, EVP_PKEY *peer, uint8_t *out, size_t cap);
 
 #endif  // AWSLC_GO_SHIM_H

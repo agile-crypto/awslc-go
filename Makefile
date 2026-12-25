@@ -7,7 +7,7 @@
 #   cgocheck2   all tests under the deep cgo pointer checker
 #   nocgo       build, vet and test the CGO_ENABLED=0 configuration
 #   api-parity  fail if the cgo and CGO_ENABLED=0 builds of ./awslc export different APIs
-#   done-when   run the tests the Done-when lines of E1-1, E1-2 and E1-3 name, and fail unless each one reports PASS
+#   done-when   run the tests the Done-when lines of E1-1 to E1-4 name, and fail unless each one reports PASS
 #   vet         go vet
 #   fmt-check   fail if any Go source is not gofmt'd
 #
@@ -101,7 +101,12 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestSignOptionsRejectsInapplicableOptions TestSignContextLengthLimit TestConcurrentSignVerifyOnSharedKey \
 	TestEd25519RFC8032 TestMLDSAFIPS204KAT TestECDSAP1363 \
 	TestSignDeterministicUnavailable TestSecp256k1Available TestEd448X448Unavailable \
-	TestSignerOutlivesKeyClose TestDifferentialSignVerify TestDifferentialSignVerifyWithOsslGo
+	TestSignerOutlivesKeyClose TestDifferentialSignVerify TestDifferentialSignVerifyWithOsslGo \
+	TestOAEPMGF1DefaultsToHash TestRSAKEMDefault TestX25519KEMUnavailable TestDecapsulateInto \
+	TestDeriveCofactorModeUnavailable TestKEMSetParamsRejectsWrongKeyType TestMLKEMImplicitRejection \
+	TestDeriveRejectsMismatchedPeer TestOAEPDecryptErrorIsBare TestOAEPLabelOverMaxInt32Rejected \
+	TestHybridKEMNotOffered TestKEMRoundTrip TestKEMRejectsSignatureOnlyKeys TestSignRejectsNonSigningKeys TestMLKEMFIPS203KAT \
+	TestWycheproofRSAOAEP TestWycheproofX25519 TestWycheproofECDH TestDeriveLockOrder TestAsymCgoCalls
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \

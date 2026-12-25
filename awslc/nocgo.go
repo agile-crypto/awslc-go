@@ -193,6 +193,50 @@ func (k *Key) SignDigest(digest []byte, opts *SignOptions) ([]byte, error) {
 // VerifyDigest returns ErrUnavailable.
 func (k *Key) VerifyDigest(digest, sig []byte, opts *SignOptions) error { return ErrUnavailable }
 
+// OAEPOptions configures RSA-OAEP.
+type OAEPOptions struct {
+	Hash     DigestName
+	MGF1Hash DigestName
+	Label    []byte
+}
+
+// MaxOAEPPlaintext returns ErrUnavailable.
+func (k *Key) MaxOAEPPlaintext(opts *OAEPOptions) (int, error) { return 0, ErrUnavailable }
+
+// Encrypt returns ErrUnavailable.
+func (k *Key) Encrypt(plaintext []byte, opts *OAEPOptions) ([]byte, error) {
+	return nil, ErrUnavailable
+}
+
+// Decrypt returns ErrUnavailable.
+func (k *Key) Decrypt(ciphertext []byte, opts *OAEPOptions) ([]byte, error) {
+	return nil, ErrUnavailable
+}
+
+// Encapsulate returns ErrUnavailable.
+func (k *Key) Encapsulate() (ciphertext, secret []byte, err error) { return nil, nil, ErrUnavailable }
+
+// Decapsulate returns ErrUnavailable.
+func (k *Key) Decapsulate(ciphertext []byte) ([]byte, error) { return nil, ErrUnavailable }
+
+// DecapsulateInto returns ErrUnavailable.
+func (k *Key) DecapsulateInto(ciphertext []byte, sb *SecureBuffer) (int, error) {
+	return 0, ErrUnavailable
+}
+
+// DeriveOptions configures key agreement.
+type DeriveOptions struct {
+	CofactorMode bool
+}
+
+// Derive returns ErrUnavailable.
+func (k *Key) Derive(peer *Key, opts *DeriveOptions) ([]byte, error) { return nil, ErrUnavailable }
+
+// DeriveSharedKey returns ErrUnavailable.
+func DeriveSharedKey(secret []byte, context string, n int) ([]byte, error) {
+	return nil, ErrUnavailable
+}
+
 // Signer is unavailable in a build without cgo.
 type Signer struct{}
 
