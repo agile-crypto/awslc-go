@@ -237,6 +237,33 @@ func DeriveSharedKey(secret []byte, context string, n int) ([]byte, error) {
 	return nil, ErrUnavailable
 }
 
+// GenerateKeyInto returns ErrUnavailable (ErrClosed on a closed Context).
+func (c *Context) GenerateKeyInto(sb *SecureBuffer) error { return c.open(unavailable) }
+
+// NewAEADFromSecure returns ErrUnavailable (ErrClosed on a closed Context).
+func (c *Context) NewAEADFromSecure(name CipherName, sb *SecureBuffer, opts ...AEADOption) (*AEAD, error) {
+	return nil, c.open(unavailable)
+}
+
+// MarshalPrivateKeyInto returns ErrUnavailable.
+func (k *Key) MarshalPrivateKeyInto(sb *SecureBuffer) (int, error) { return 0, ErrUnavailable }
+
+// ParsePrivateKeySecure returns ErrUnavailable (ErrClosed on a closed Context).
+func (c *Context) ParsePrivateKeySecure(sb *SecureBuffer, n int) (*Key, error) {
+	return nil, c.open(unavailable)
+}
+
+// WrapKey returns ErrUnavailable.
+func WrapKey(kek *KeyWrap, sb *SecureBuffer) ([]byte, error) { return nil, ErrUnavailable }
+
+// MarshalPrivateKeyWrapped returns ErrUnavailable.
+func (k *Key) MarshalPrivateKeyWrapped(kek *KeyWrap) ([]byte, error) { return nil, ErrUnavailable }
+
+// UnwrapKeyInto returns ErrUnavailable.
+func UnwrapKeyInto(kek *KeyWrap, blob []byte, sb *SecureBuffer) (int, error) {
+	return 0, ErrUnavailable
+}
+
 // Signer is unavailable in a build without cgo.
 type Signer struct{}
 

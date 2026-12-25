@@ -106,7 +106,9 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestDeriveCofactorModeUnavailable TestKEMSetParamsRejectsWrongKeyType TestMLKEMImplicitRejection \
 	TestDeriveRejectsMismatchedPeer TestOAEPDecryptErrorIsBare TestOAEPLabelOverMaxInt32Rejected \
 	TestHybridKEMNotOffered TestKEMRoundTrip TestKEMRejectsSignatureOnlyKeys TestSignRejectsNonSigningKeys TestMLKEMFIPS203KAT \
-	TestWycheproofRSAOAEP TestWycheproofX25519 TestWycheproofECDH TestDeriveLockOrder TestAsymCgoCalls
+	TestWycheproofRSAOAEP TestWycheproofX25519 TestWycheproofECDH TestDeriveLockOrder TestAsymCgoCalls \
+	TestSecureExportRoundTrip TestWrappedExportIsRFC5649 TestUnwrapKeyIntoRejectsTampered \
+	TestSecureExportRejectsShortBuffer TestResidueSecureExport TestSecureExportCgoCalls
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \

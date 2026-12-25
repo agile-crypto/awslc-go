@@ -839,7 +839,7 @@ static void marshal_finish(awslc_res *res, CBB *cbb, int ok, uint8_t **out) {
   CBB_cleanup(cbb);
 }
 
-#define AWSLC_MARSHAL_CAP 12288  // > PKCS#8 of RSA-16384 (about 9.4 KiB) and of ML-DSA-87 (4962 bytes)
+// AWSLC_MARSHAL_CAP (shim.h) is the CBB's initial size: no PKCS#8 the binding makes is larger.
 
 awslc_res awslc_marshal_pkcs8(const EVP_PKEY *key, uint8_t **out) {
   AWSLC_BEGIN(res);
@@ -2040,5 +2040,92 @@ out:
     res.approved = 0;
   }
   EVP_PKEY_CTX_free(ctx);
+  AWSLC_END(res);
+}
+
+// ---- Secure export ----
+
+#include <openssl/rand.h>
+
+awslc_res awslc_rand_into(uint8_t *out, size_t n) {
+  AWSLC_BEGIN(res);
+  int rc;
+  AWSLC_SERVICE(res, rc, RAND_bytes(out, n));
+  res.rc = rc == 1 ? AWSLC_OK : AWSLC_FAIL;
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+    OPENSSL_cleanse(out, n);
+  } else {
+    res.outlen = n;
+  }
+  AWSLC_END(res);
+}
+
+// pkcs8_on_stack writes the PKCS#8 awslc_marshal_pkcs8 makes for key into buf (AWSLC_MARSHAL_CAP bytes, the
+// caller's stack) through a fixed CBB, which never allocates, and returns its length, or 0 with buf wiped.
+static size_t pkcs8_on_stack(const EVP_PKEY *key, uint8_t *buf) {
+  CBB cbb;
+  size_t len = 0;
+  int ok = CBB_init_fixed(&cbb, buf, AWSLC_MARSHAL_CAP);
+  ok = ok && (EVP_PKEY_id(key) == EVP_PKEY_PQDSA ? marshal_mldsa(&cbb, key) : EVP_marshal_private_key(&cbb, key));
+  ok = ok && CBB_finish(&cbb, NULL, &len);
+  if (!ok || len == 0) {
+    CBB_cleanup(&cbb);
+    OPENSSL_cleanse(buf, AWSLC_MARSHAL_CAP);
+    return 0;
+  }
+  return len;
+}
+
+awslc_res awslc_marshal_pkcs8_into(const EVP_PKEY *key, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  uint8_t buf[AWSLC_MARSHAL_CAP];
+  size_t len = pkcs8_on_stack(key, buf);
+  res.rc = AWSLC_FAIL;
+  if (len == 0) {
+    goto out;
+  }
+  if (len > cap) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_BUFFER_TOO_SMALL);  // nothing written to out
+    goto out;
+  }
+  // A byte at a time through volatile pointers, not memcpy, as awslc_arena_copy: memcpy leaves its last bytes
+  // in a vector register (AWSLC_END clears them too).
+  const volatile uint8_t *s = buf;
+  volatile uint8_t *d = out;
+  for (size_t i = 0; i < len; i++) {
+    d[i] = s[i];
+  }
+  // cap is the whole SecureBuffer: the rest of it is zeroed (D-17 item 3), so what a reused buffer held
+  // before (another key's DER) does not stay after this one.
+  if (len < cap) {
+    OPENSSL_cleanse(out + len, cap - len);
+  }
+  res.outlen = len;
+  res.rc = AWSLC_OK;
+out:
+  OPENSSL_cleanse(buf, sizeof(buf));
+  AWSLC_END(res);
+}
+
+awslc_res awslc_marshal_pkcs8_wrapped(const EVP_PKEY *key, const uint8_t *ks, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  uint8_t buf[AWSLC_MARSHAL_CAP];
+  size_t len = pkcs8_on_stack(key, buf), n = 0;
+  res.rc = AWSLC_FAIL;
+  if (len == 0) {
+    goto out;
+  }
+  // RFC 5649: the DER padded to whole 8-byte blocks, plus the 8-byte integrity block. kwp_wrap builds the
+  // padded payload in out itself (no allocation) and wraps it in place.
+  size_t wrapped = ((len + 7) & ~(size_t)7) + 8;
+  if (wrapped > cap || !kwp_wrap((const AES_KEY *)ks, out, wrapped, &n, buf, len) || n != wrapped) {
+    OPENSSL_cleanse(out, cap);
+    goto out;
+  }
+  res.outlen = n;
+  res.rc = AWSLC_OK;
+out:
+  OPENSSL_cleanse(buf, sizeof(buf));
   AWSLC_END(res);
 }
