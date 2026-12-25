@@ -2096,6 +2096,11 @@ awslc_res awslc_marshal_pkcs8_into(const EVP_PKEY *key, uint8_t *out, size_t cap
   for (size_t i = 0; i < len; i++) {
     d[i] = s[i];
   }
+  // cap is the whole SecureBuffer: the rest of it is zeroed (D-17 item 3), so what a reused buffer held
+  // before (another key's DER) does not stay after this one.
+  if (len < cap) {
+    OPENSSL_cleanse(out + len, cap - len);
+  }
   res.outlen = len;
   res.rc = AWSLC_OK;
 out:

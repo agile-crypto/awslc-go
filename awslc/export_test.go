@@ -34,6 +34,14 @@ func newKWP(t *testing.T, kek []byte) *KeyWrap {
 	return w
 }
 
+// fill sets every byte of sb to b, as a buffer that held another secret before would be.
+func fill(sb *SecureBuffer, b byte) {
+	p := sb.Bytes()
+	for i := range p {
+		p[i] = b
+	}
+}
+
 // TestSecureExportRoundTrip checks the SecureBuffer paths against the plain []byte paths:
 //
 //   - AES-256: GenerateKeyInto fills a 32-byte SecureBuffer (not all zero, two calls differ);
@@ -85,6 +93,7 @@ func TestSecureExportRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			sb := newSB(t, 8192)
+			fill(sb, 0xAA) // a reused buffer: what it held before must not stay after the DER (D-17 item 3)
 			n, err := k.MarshalPrivateKeyInto(sb)
 			if err != nil || n != len(der) || !bytes.Equal(sb.Bytes()[:n], der) || !allZero(sb.Bytes()[n:]) {
 				t.Fatalf("MarshalPrivateKeyInto = %d, %v; want %d, MarshalPKCS8's bytes then zeros", n, err, len(der))
@@ -149,6 +158,12 @@ func TestWrappedExportIsRFC5649(t *testing.T) {
 			if err != nil || n != len(der) || !bytes.Equal(sb.Bytes()[:n], der) || !allZero(sb.Bytes()[n:]) {
 				t.Fatalf("%v: UnwrapKeyInto = %d, %v; want %d and the DER", c.alg, n, err, len(der))
 			}
+			// A larger buffer that held something before: the DER at its start, all the rest zero (D-17 item 3).
+			big := newSB(t, len(blob)+64)
+			fill(big, 0xAA)
+			if n, err := UnwrapKeyInto(w, blob, big); err != nil || n != len(der) || !bytes.Equal(big.Bytes()[:n], der) || !allZero(big.Bytes()[n:]) {
+				t.Errorf("%v: UnwrapKeyInto a reused %d-byte buffer = %d, %v; want the DER, then zeros", c.alg, big.Len(), n, err)
+			}
 			k2, err := Default.ParsePrivateKeySecure(sb, n)
 			if err != nil {
 				t.Fatal(err)
@@ -210,8 +225,9 @@ func TestWrappedExportIsRFC5649(t *testing.T) {
 }
 
 // TestUnwrapKeyIntoRejectsTampered checks R15: a wrapped Ed25519 PKCS#8 with any one byte changed (each byte
-// position, each bit of the first and last byte), and a blob wrapped under another KEK, give exactly
-// ErrVerification from UnwrapKeyInto, and the SecureBuffer stays all zero.
+// position, each bit of the first and last byte), a blob of a length AES-KWP cannot have, and a blob wrapped
+// under another KEK, give exactly ErrVerification from UnwrapKeyInto, and the SecureBuffer (exactly sized,
+// and a larger one, each filled beforehand) is all zero afterwards.
 func TestUnwrapKeyIntoRejectsTampered(t *testing.T) {
 	k := genKey(t, Ed25519)
 	w := newKWP(t, bytes.Repeat([]byte{0x42}, 32))
@@ -220,15 +236,26 @@ func TestUnwrapKeyIntoRejectsTampered(t *testing.T) {
 		t.Fatal(err)
 	}
 	sb := newSB(t, len(blob)-8)
+	bigger := newSB(t, len(blob)+64)
 	try := func(what string, bad []byte, kw *KeyWrap) {
 		t.Helper()
-		n, err := UnwrapKeyInto(kw, bad, sb)
-		if err != ErrVerification || n != 0 {
-			t.Errorf("%s: UnwrapKeyInto = %d, %#v; want 0 and exactly ErrVerification", what, n, err)
+		// Each buffer holds something before the call, as a reused one would: a failed unwrap leaves it all
+		// zero, not only the part the blob would have filled (D-17 item 3).
+		for _, b := range []*SecureBuffer{sb, bigger} {
+			fill(b, 0xAA)
+			n, err := UnwrapKeyInto(kw, bad, b)
+			if err != ErrVerification || n != 0 {
+				t.Errorf("%s: UnwrapKeyInto a %d-byte buffer = %d, %#v; want 0 and exactly ErrVerification", what, b.Len(), n, err)
+			}
+			if !allZero(b.Bytes()) {
+				t.Fatalf("%s: the %d-byte SecureBuffer is not zero after a failed unwrap", what, b.Len())
+			}
 		}
-		if !allZero(sb.Bytes()) {
-			t.Fatalf("%s: the SecureBuffer is not zero after a failed unwrap", what)
-		}
+	}
+	// A blob of a length no AES-KWP wrap has does not unwrap either: exactly ErrVerification, as KeyWrap.Unwrap,
+	// refused in Go before any cgo call.
+	for _, n := range []int{0, 8, 15, 17, len(blob) - 1} {
+		noCgo(t, itoa(n)+"-byte blob", func() { try(itoa(n)+"-byte blob", blob[:n], w) })
 	}
 	for i := range blob {
 		bad := bytes.Clone(blob)
@@ -250,7 +277,8 @@ func TestUnwrapKeyIntoRejectsTampered(t *testing.T) {
 
 // TestSecureExportRejectsShortBuffer checks D-17 item 3's length rules, each in Go before any cgo call, each
 // leaving the SecureBuffer zero: MarshalPrivateKeyInto into a buffer one byte shorter than the DER;
-// UnwrapKeyInto into one shorter than len(blob)-8, and of a blob of a length KWP cannot have; NewAEADFromSecure
+// UnwrapKeyInto into one shorter than len(blob)-8 (a blob of a length KWP cannot have is
+// TestUnwrapKeyIntoRejectsTampered's: exactly ErrVerification); NewAEADFromSecure
 // with a buffer that is not the key length; ParsePrivateKeySecure with n of 0, of -1 and of more than sb.Len();
 // an unpadded KeyWrap for the three wrapped variants; a public key for the marshal variants; a nil or closed
 // SecureBuffer (ErrClosed).
@@ -290,8 +318,6 @@ func TestSecureExportRejectsShortBuffer(t *testing.T) {
 	}{
 		{"MarshalPrivateKeyInto one byte short", short, func() error { _, err := k.MarshalPrivateKeyInto(short); return err }, false},
 		{"UnwrapKeyInto one byte short", shortUnwrap, func() error { _, err := UnwrapKeyInto(w, blob, shortUnwrap); return err }, false},
-		{"UnwrapKeyInto of a 15-byte blob", shortUnwrap, func() error { _, err := UnwrapKeyInto(w, blob[:15], shortUnwrap); return err }, false},
-		{"UnwrapKeyInto of a blob not in 8-byte blocks", shortUnwrap, func() error { _, err := UnwrapKeyInto(w, blob[:len(blob)-1], shortUnwrap); return err }, false},
 		{"NewAEADFromSecure(AES-256-GCM) with 31 bytes", aes, func() error { _, err := Default.NewAEADFromSecure(AES256GCM, aes); return err }, false},
 		{"NewAEADFromSecure(AES-128-GCM) with 31 bytes", aes, func() error { _, err := Default.NewAEADFromSecure(AES128GCM, aes); return err }, false},
 		{"NewAEADFromSecure of a key wrap", aes, func() error { _, err := Default.NewAEADFromSecure(AES256WrapPad, aes); return err }, false},
@@ -357,7 +383,9 @@ func TestSecureExportRejectsShortBuffer(t *testing.T) {
 	}
 }
 
-// TestSecureExportCgoCalls is the cgo budget of the export variants (R1): each is one cgo call.
+// TestSecureExportCgoCalls is the cgo budget of the export variants (R1): each is one cgo call, except
+// NewAEADFromSecure, which has NewAEAD's budget: one for AES-CCM (the keyed template), two for AES-GCM and
+// ChaCha20-Poly1305 (the locked memory of the key schedule, then its init).
 func TestSecureExportCgoCalls(t *testing.T) {
 	k := genKey(t, Ed25519)
 	w := newKWP(t, bytes.Repeat([]byte{0x42}, 32))
@@ -371,32 +399,49 @@ func TestSecureExportCgoCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	var parsed []*Key
+	var aeads []*AEAD
 	defer func() {
 		for _, k := range parsed {
 			k.Close()
 		}
+		for _, a := range aeads {
+			a.Close()
+		}
 	}()
+	newAEADFrom := func(name CipherName) func() error {
+		return func() error {
+			a, err := Default.NewAEADFromSecure(name, sym)
+			if a != nil {
+				aeads = append(aeads, a)
+			}
+			return err
+		}
+	}
 	for _, c := range []struct {
-		name string
-		f    func() error
+		name  string
+		calls int64
+		f     func() error
 	}{
-		{"GenerateKeyInto", func() error { return Default.GenerateKeyInto(sym) }},
-		{"MarshalPrivateKeyInto", func() error { _, err := k.MarshalPrivateKeyInto(sb); return err }},
-		{"ParsePrivateKeySecure", func() error {
+		{"GenerateKeyInto", 1, func() error { return Default.GenerateKeyInto(sym) }},
+		{"MarshalPrivateKeyInto", 1, func() error { _, err := k.MarshalPrivateKeyInto(sb); return err }},
+		{"ParsePrivateKeySecure", 1, func() error {
 			k2, err := Default.ParsePrivateKeySecure(sb, n)
 			parsed = append(parsed, k2)
 			return err
 		}},
-		{"WrapKey", func() error { _, err := WrapKey(w, sym); return err }},
-		{"MarshalPrivateKeyWrapped", func() error { _, err := k.MarshalPrivateKeyWrapped(w); return err }},
-		{"UnwrapKeyInto", func() error { _, err := UnwrapKeyInto(w, blob, out); return err }},
+		{"WrapKey", 1, func() error { _, err := WrapKey(w, sym); return err }},
+		{"MarshalPrivateKeyWrapped", 1, func() error { _, err := k.MarshalPrivateKeyWrapped(w); return err }},
+		{"UnwrapKeyInto", 1, func() error { _, err := UnwrapKeyInto(w, blob, out); return err }},
+		{"NewAEADFromSecure(AES-256-CCM)", 1, newAEADFrom(AES256CCM)},
+		{"NewAEADFromSecure(AES-256-GCM)", 2, newAEADFrom(AES256GCM)},
+		{"NewAEADFromSecure(ChaCha20-Poly1305)", 2, newAEADFrom(ChaCha20Poly1305)},
 	} {
 		before := runtime.NumCgoCall()
 		if err := c.f(); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if d := runtime.NumCgoCall() - before; d != 1 {
-			t.Errorf("%s made %d cgo calls, want 1", c.name, d)
+		if d := runtime.NumCgoCall() - before; d != c.calls {
+			t.Errorf("%s made %d cgo calls, want %d", c.name, d, c.calls)
 		}
 	}
 }

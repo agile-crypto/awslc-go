@@ -14,12 +14,14 @@ import (
 
 // The secure export variants (DESIGN 6.4.5, R21, D-17 item 3). The plain functions return key bytes as a Go
 // slice the caller owns; these keep them out of the Go heap: in a SecureBuffer (locked, excluded from core
-// dumps, wiped on Close), or wrapped with AES-KWP (RFC 5649) under a KeyWrap. Each is one cgo call (R1).
+// dumps, wiped on Close), or wrapped with AES-KWP (RFC 5649) under a KeyWrap. Each is one cgo call (R1),
+// except NewAEADFromSecure, which costs what NewAEAD does (two calls for AES-GCM and ChaCha20-Poly1305).
 //
-// A function that writes into a SecureBuffer writes at its start, returns the length it wrote, and leaves the
-// rest as it was. A buffer too short for the output is an error, checked in Go before any cgo call where the
-// length is known, and then nothing is written. A function that reads a key from a SecureBuffer reads all of
-// it, or its first n bytes when it takes n. A nil or closed SecureBuffer or KeyWrap is ErrClosed.
+// A function that writes into a SecureBuffer writes at its start, returns the length it wrote, and zeroes the
+// rest, so that what a reused buffer held before does not stay next to the new key. A buffer too short for
+// the output is an error, checked in Go before any cgo call where the length is known, and then nothing is
+// written. A function that reads a key from a SecureBuffer reads all of it, or its first n bytes when it takes
+// n. A nil or closed SecureBuffer or KeyWrap is ErrClosed.
 
 // kwpOverhead is RFC 5649's integrity block.
 const kwpOverhead = 8
@@ -174,10 +176,9 @@ func (k *Key) MarshalPrivateKeyWrapped(kek *KeyWrap) ([]byte, error) {
 	return out, err
 }
 
-// UnwrapKeyInto unwraps blob with kek (AES-KWP, RFC 5649) into the start of sb and returns the key's length.
-// sb.Len() must be at least len(blob)-8; the bytes from the key's end to len(blob)-8, which held the padding,
-// are left zero, and the rest of sb is not touched. A blob that does not unwrap is exactly ErrVerification,
-// and sb's first len(blob)-8 bytes are zeroed (R15).
+// UnwrapKeyInto unwraps blob with kek (AES-KWP, RFC 5649) into the start of sb and returns the key's length;
+// the rest of sb is zeroed. sb.Len() must be at least len(blob)-8. A blob that does not unwrap, a blob of a
+// length no AES-KWP wrap has included, is exactly ErrVerification, and all of sb is zeroed (R15).
 func UnwrapKeyInto(kek *KeyWrap, blob []byte, sb *SecureBuffer) (int, error) {
 	var out int
 	err := paddedKeyWrap("UnwrapKeyInto", kek, func(ks *C.uint8_t) error {
@@ -186,15 +187,17 @@ func UnwrapKeyInto(kek *KeyWrap, blob []byte, sb *SecureBuffer) (int, error) {
 				return fmt.Errorf("awslc: UnwrapKeyInto: %w", err)
 			}
 			if len(blob) < 16 || len(blob)%8 != 0 {
-				return fmt.Errorf("awslc: UnwrapKeyInto: a %d-byte blob is not an AES-KWP wrap (16 bytes or more, in 8-byte blocks)", len(blob))
+				// Not a wrap at all (KeyWrap.Unwrap's rule): refused in Go, with the failed unwrap's result.
+				clear(unsafe.Slice((*byte)(unsafe.Pointer(data)), n))
+				return ErrVerification
 			}
 			want := len(blob) - kwpOverhead
 			if n < want {
 				return fmt.Errorf("awslc: UnwrapKeyInto: a %d-byte SecureBuffer is shorter than the %d bytes the blob unwraps to", n, want)
 			}
-			// The shim writes the candidate key before it checks the integrity value and wipes all it was
-			// given on failure: exactly len(blob)-8 bytes, so the rest of sb is never touched.
-			res := C.awslc_keywrap_run(ks, 1, 0, cbytes(blob), C.size_t(len(blob)), data, C.size_t(want))
+			// The shim gets all of sb: it writes the candidate key before it checks the integrity value, and
+			// wipes all of sb on failure; on success it zeroes sb past the key.
+			res := C.awslc_keywrap_run(ks, 1, 0, cbytes(blob), C.size_t(len(blob)), data, C.size_t(n))
 			if err := resultError("UnwrapKeyInto", &res); err != nil {
 				return err
 			}

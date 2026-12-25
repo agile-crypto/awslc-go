@@ -454,8 +454,9 @@ awslc_res awslc_derive(EVP_PKEY *key, EVP_PKEY *peer, uint8_t *out, size_t cap);
 // awslc_rand_into fills the n bytes at out with RAND_bytes. Class service (random).
 awslc_res awslc_rand_into(uint8_t *out, size_t n);
 
-// awslc_marshal_pkcs8_into writes the bytes awslc_marshal_pkcs8 makes for key into out (cap bytes) and sets
-// res.outlen. A DER longer than cap is an error and nothing is written. Class passthrough.
+// awslc_marshal_pkcs8_into writes the bytes awslc_marshal_pkcs8 makes for key into out (cap bytes), zeroes
+// out past them, and sets res.outlen. A DER longer than cap is an error and nothing is written. Class
+// passthrough.
 awslc_res awslc_marshal_pkcs8_into(const EVP_PKEY *key, uint8_t *out, size_t cap);
 
 // awslc_marshal_pkcs8_wrapped wraps the PKCS#8 of key with RFC 5649 under the key schedules ks
