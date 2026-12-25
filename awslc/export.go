@@ -160,6 +160,8 @@ func (k *Key) MarshalPrivateKeyWrapped(kek *KeyWrap) ([]byte, error) {
 			return fmt.Errorf("awslc: MarshalPrivateKeyWrapped: the key has no private half")
 		}
 		return paddedKeyWrap("MarshalPrivateKeyWrapped", kek, func(ks *C.uint8_t) error {
+			// Room for the largest PKCS#8 the binding makes, padded, and the integrity block; the shim checks
+			// the real length.
 			buf := make([]byte, C.AWSLC_MARSHAL_CAP+kwpOverhead)
 			res := C.awslc_marshal_pkcs8_wrapped(p, ks, cbytes(buf), C.size_t(len(buf)))
 			if err := resultError("MarshalPrivateKeyWrapped", &res); err != nil {

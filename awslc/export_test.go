@@ -332,6 +332,14 @@ func TestSecureExportRejectsShortBuffer(t *testing.T) {
 	if n, err := k.MarshalPrivateKeyInto(full); err != nil || n != len(der) {
 		t.Errorf("MarshalPrivateKeyInto a buffer of exactly the DER's length = %d, %v", n, err)
 	}
+	// n = 1 is inside 1..sb.Len(): it reaches AWS-LC, which refuses one byte as DER.
+	before := runtime.NumCgoCall()
+	if _, err := Default.ParsePrivateKeySecure(full, 1); err == nil {
+		t.Error("ParsePrivateKeySecure of one byte succeeded")
+	}
+	if d := runtime.NumCgoCall() - before; d != 1 {
+		t.Errorf("ParsePrivateKeySecure with n = 1 made %d cgo calls; want 1 (n = 1 is in range, the parser refuses it)", d)
+	}
 	exact := newSB(t, len(blob)-8)
 	if n, err := UnwrapKeyInto(w, blob, exact); err != nil || n != len(der) {
 		t.Errorf("UnwrapKeyInto a buffer of exactly len(blob)-8 = %d, %v", n, err)

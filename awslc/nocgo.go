@@ -237,20 +237,20 @@ func DeriveSharedKey(secret []byte, context string, n int) ([]byte, error) {
 	return nil, ErrUnavailable
 }
 
-// GenerateKeyInto returns ErrUnavailable.
-func (c *Context) GenerateKeyInto(sb *SecureBuffer) error { return ErrUnavailable }
+// GenerateKeyInto returns ErrUnavailable (ErrClosed on a closed Context).
+func (c *Context) GenerateKeyInto(sb *SecureBuffer) error { return c.open(unavailable) }
 
-// NewAEADFromSecure returns ErrUnavailable.
+// NewAEADFromSecure returns ErrUnavailable (ErrClosed on a closed Context).
 func (c *Context) NewAEADFromSecure(name CipherName, sb *SecureBuffer, opts ...AEADOption) (*AEAD, error) {
-	return nil, ErrUnavailable
+	return nil, c.open(unavailable)
 }
 
 // MarshalPrivateKeyInto returns ErrUnavailable.
 func (k *Key) MarshalPrivateKeyInto(sb *SecureBuffer) (int, error) { return 0, ErrUnavailable }
 
-// ParsePrivateKeySecure returns ErrUnavailable.
+// ParsePrivateKeySecure returns ErrUnavailable (ErrClosed on a closed Context).
 func (c *Context) ParsePrivateKeySecure(sb *SecureBuffer, n int) (*Key, error) {
-	return nil, ErrUnavailable
+	return nil, c.open(unavailable)
 }
 
 // WrapKey returns ErrUnavailable.
