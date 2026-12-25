@@ -38,6 +38,26 @@ func unhex(t testing.TB, s string) []byte {
 	return b
 }
 
+// fipsRefusesAEAD is the FIPS flavour's expectation for an AEAD this flavour does not offer
+// (ChaCha20-Poly1305, D-18 item 7). For such a name it runs newAEAD, requires ErrUnavailable, no AEAD and no
+// cgo call, and returns true: the caller's row is done. For any other name, or in the default flavour, it
+// runs nothing and returns false, and the row runs as it always has.
+func fipsRefusesAEAD(t testing.TB, name CipherName, newAEAD func() (*AEAD, error)) bool {
+	t.Helper()
+	if !fipsBuild || name != ChaCha20Poly1305 {
+		return false
+	}
+	before := runtime.NumCgoCall()
+	a, err := newAEAD()
+	if n := runtime.NumCgoCall() - before; n != 0 {
+		t.Errorf("FIPS flavour: %v constructor made %d cgo calls before refusing, want 0", name, n)
+	}
+	if a != nil || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("FIPS flavour: %v constructor = %v, %v; want nil and ErrUnavailable (D-18 item 7)", name, a, err)
+	}
+	return true
+}
+
 // runWycheproofAEAD runs a Wycheproof AEAD file: a valid case must seal to ct||tag and open back to msg; an
 // invalid case must be refused by NewAEAD (its sizes) or fail Open with exactly ErrVerification.
 func runWycheproofAEAD(t *testing.T, file string, name func(keyBytes int) CipherName) {
@@ -89,6 +109,30 @@ func TestWycheproofAESGCM(t *testing.T) {
 }
 
 func TestWycheproofChaCha20Poly1305(t *testing.T) {
+	// D-18 item 7: in the FIPS flavour every case's NewAEAD returns ErrUnavailable before any cgo call.
+	if fipsBuild {
+		groups, n, err := testvectors.ReadWycheproof("v1/chacha20_poly1305_test.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused := 0
+		for _, g := range groups {
+			for _, tc := range g.Tests {
+				key, iv := tc.Hex("key"), tc.Hex("iv")
+				if !fipsRefusesAEAD(t, ChaCha20Poly1305, func() (*AEAD, error) {
+					return Default.NewAEAD(ChaCha20Poly1305, key, WithIVSize(len(iv)), WithTagSize(g.Ints["tagSize"]/8))
+				}) {
+					t.Fatal("fipsRefusesAEAD did not run in the FIPS flavour")
+				}
+				refused++
+			}
+		}
+		if refused != n || n == 0 {
+			t.Fatalf("FIPS flavour: %d of %d cases refused", refused, n)
+		}
+		t.Logf("Wycheproof v1/chacha20_poly1305_test.json, FIPS flavour: all %d cases refused by NewAEAD with ErrUnavailable, no cgo call (D-18 item 7)", n)
+		return
+	}
 	runWycheproofAEAD(t, "v1/chacha20_poly1305_test.json", func(int) CipherName { return ChaCha20Poly1305 })
 }
 
@@ -174,6 +218,9 @@ func TestWycheproofAESCCM(t *testing.T) {
 func TestOpenWritesIntoDst(t *testing.T) {
 	for _, name := range []CipherName{AES256GCM, ChaCha20Poly1305, AES256CCM} {
 		t.Run(name.String(), func(t *testing.T) {
+			if fipsRefusesAEAD(t, name, func() (*AEAD, error) { return Default.NewAEAD(name, bytes.Repeat([]byte{7}, 32)) }) {
+				return
+			}
 			a, err := Default.NewAEAD(name, bytes.Repeat([]byte{7}, 32))
 			if err != nil {
 				t.Fatal(err)
@@ -222,6 +269,9 @@ func TestOpenWritesIntoDst(t *testing.T) {
 // the tag; CBC decryption with bad padding; key unwrap of a changed or malformed input.
 func TestOracleErrorsAreBare(t *testing.T) {
 	for _, name := range []CipherName{AES128GCM, AES256GCM, ChaCha20Poly1305, AES128CCM, AES256CCM} {
+		if fipsRefusesAEAD(t, name, func() (*AEAD, error) { return Default.NewAEAD(name, make([]byte, 32)) }) {
+			continue
+		}
 		a, err := Default.NewAEAD(name, make([]byte, map[bool]int{true: 32, false: 16}[name == AES256GCM || name == ChaCha20Poly1305 || name == AES256CCM]))
 		if err != nil {
 			t.Fatal(err)
@@ -386,6 +436,9 @@ func TestAEADCloseIsSafeAgainstInFlightOperations(t *testing.T) {
 // single goroutine gets and the plaintext back, under -race.
 func TestAEADConcurrentSealOpen(t *testing.T) {
 	for _, name := range []CipherName{AES256GCM, ChaCha20Poly1305, AES256CCM} {
+		if fipsRefusesAEAD(t, name, func() (*AEAD, error) { return Default.NewAEAD(name, bytes.Repeat([]byte{1}, 32)) }) {
+			continue
+		}
 		a, err := Default.NewAEAD(name, bytes.Repeat([]byte{1}, 32))
 		if err != nil {
 			t.Fatal(err)

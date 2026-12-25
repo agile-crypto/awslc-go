@@ -365,7 +365,15 @@ int awslc_name_info(int kind, int id, int *nid, int *size, const char **sn) {
       }
       const EVP_CIPHER *c = awslc_cipher(id);
       if (c == NULL) return 0;
-      *nid = EVP_CIPHER_nid(c);
+      // D-18 item 6, both flavours: the CCM ids take the NID of the binding's own table. The FIPS module's
+      // EVP_aes_192_ccm and EVP_aes_256_ccm report NID_aes_128_ccm (crypto/fipsmodule/cipher/e_aesccm.c at
+      // 1276fc7d); the key length still comes from the cipher.
+      switch (id) {
+        case 4: *nid = NID_aes_128_ccm; break;
+        case 5: *nid = NID_aes_192_ccm; break;
+        case 6: *nid = NID_aes_256_ccm; break;
+        default: *nid = EVP_CIPHER_nid(c); break;
+      }
       *size = (int)EVP_CIPHER_key_length(c);
       const EVP_AEAD *a = awslc_aead(id);
       if (a != NULL && (int)EVP_AEAD_key_length(a) != *size) {
@@ -441,6 +449,119 @@ static int mldsa_nid(int alg) {
   }
 }
 
+// D-18 item 1. The FIPS module (AWS-LC FIPS 4.0.0, built with BORINGSSL_FIPS) declares neither
+// EVP_PKEY_pqdsa_get_type, EVP_PKEY_kem_get_type nor EVP_PKEY_get_private_seed, so in that flavour the
+// parameter set and the private half are found through calls it does declare. The default flavour keeps the
+// v5.18.0 calls. Each helper returns the same answer in both flavours (TestNamesResolve, the key_info and KAT
+// tests run in both).
+#if defined(BORINGSSL_FIPS)
+// mldsa_type: EVP_PKEY_bits of an ML-DSA key is 8 times its public key length (pqdsa_bits in
+// crypto/evp_extra/p_pqdsa_asn1.c at 1276fc7d): 1312, 1952 and 2592 bytes.
+static int mldsa_type(const EVP_PKEY *key) {
+  switch (EVP_PKEY_bits(key)) {
+    case 8 * 1312: return NID_MLDSA44;
+    case 8 * 1952: return NID_MLDSA65;
+    case 8 * 2592: return NID_MLDSA87;
+    default: return NID_undef;
+  }
+}
+
+// mlkem_type: the size query of EVP_PKEY_get_raw_public_key answers the parameter set's public key length
+// without reading key material (kem_get_pub_raw): 800, 1184 and 1568 bytes.
+static int mlkem_type(const EVP_PKEY *key) {
+  size_t n = 0;
+  if (EVP_PKEY_get_raw_public_key(key, NULL, &n) != 1) {
+    ERR_clear_error();
+    return NID_undef;
+  }
+  switch (n) {
+    case 800: return NID_MLKEM512;
+    case 1184: return NID_MLKEM768;
+    case 1568: return NID_MLKEM1024;
+    default: return NID_undef;
+  }
+}
+
+// The largest ML-KEM decapsulation key (ML-KEM-1024).
+#define AWSLC_MLKEM_MAX_DK 3168
+
+// mlkem_has_private: the module's raw-private getter answers a size query for any key, but with a buffer it
+// fails with NO_KEY_SET when there is no secret key (kem_get_priv_raw). The secret key it copies goes into a
+// stack buffer that is wiped before return (R4).
+static int mlkem_has_private(const EVP_PKEY *key) {
+  uint8_t dk[AWSLC_MLKEM_MAX_DK];
+  size_t n = sizeof(dk);
+  int priv = EVP_PKEY_get_raw_private_key(key, dk, &n) == 1;
+  OPENSSL_cleanse(dk, sizeof(dk));
+  ERR_clear_error();
+  return priv;
+}
+
+// mldsa_seed_len: the module keeps no seed and has no getter for one (D-18 item 3): ML-DSA PKCS#8 is the
+// expanded-only form.
+static int mldsa_seed_len(const EVP_PKEY *key, size_t *n) {
+  (void)key;
+  *n = 0;
+  return 0;
+}
+
+static int mldsa_get_seed(const EVP_PKEY *key, uint8_t *out, size_t *n) {
+  (void)key;
+  (void)out;
+  (void)n;
+  return 0;
+}
+
+// set_sig_context: the module's setter, which supports Ed25519ph only. Go refuses a non-empty ML-DSA context
+// in this flavour (D-18 item 2), so an ML-DSA key reaches here only with a set, empty context: the module's
+// default, and the setter is not called for it.
+static int set_sig_context(EVP_PKEY_CTX *pctx, int id, const uint8_t *c, size_t n) {
+  if (id == EVP_PKEY_PQDSA) {
+    if (n != 0) {
+      OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+      return 0;
+    }
+    return 1;
+  }
+  return EVP_PKEY_CTX_set_signature_context(pctx, c, n);
+}
+#else
+static int mldsa_type(const EVP_PKEY *key) { return EVP_PKEY_pqdsa_get_type(key); }
+
+static int mlkem_type(const EVP_PKEY *key) { return EVP_PKEY_kem_get_type(key); }
+
+// mlkem_has_private: AWS-LC's raw-private getter answers a size query before it looks for the secret key, so
+// it cannot tell a public key. The seed getter checks the secret key first: NOT_A_PRIVATE_KEY for a public
+// key, and OPERATION_NOT_SUPPORTED for a private key held without its seed (parsed from the expandedKey form).
+static int mlkem_has_private(const EVP_PKEY *key) {
+  size_t n = 0;
+  int priv;
+  if (EVP_PKEY_get_private_seed(key, NULL, &n) == 1) {
+    priv = 1;
+  } else {
+    uint32_t e = ERR_peek_last_error();
+    priv = ERR_GET_LIB(e) == ERR_LIB_EVP && ERR_GET_REASON(e) == EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE;
+  }
+  ERR_clear_error();
+  return priv;
+}
+
+static int mldsa_seed_len(const EVP_PKEY *key, size_t *n) {
+  int ok = EVP_PKEY_get_private_seed(key, NULL, n) == 1;
+  ERR_clear_error();
+  return ok;
+}
+
+static int mldsa_get_seed(const EVP_PKEY *key, uint8_t *out, size_t *n) {
+  return EVP_PKEY_get_private_seed(key, out, n) == 1;
+}
+
+static int set_sig_context(EVP_PKEY_CTX *pctx, int id, const uint8_t *c, size_t n) {
+  (void)id;
+  return EVP_PKEY_CTX_set1_signature_context_string(pctx, c, n);
+}
+#endif
+
 // key_info fills info for key and returns 1 when the binding serves its type (RSA 2048..16384 bits, EC on a
 // supported curve, Ed25519, ML-DSA-44/65/87). For any other key it pushes UNSUPPORTED_ALGORITHM (or
 // INVALID_KEYBITS) and returns 0. info->alg is the Go constant, or 0.
@@ -479,7 +600,7 @@ static int key_info(const EVP_PKEY *key, awslc_key_info *info) {
     }
     case EVP_PKEY_PQDSA: {
       size_t n = 0;
-      switch (EVP_PKEY_pqdsa_get_type(key)) {
+      switch (mldsa_type(key)) {
         case NID_MLDSA44: info->alg = 8; break;
         case NID_MLDSA65: info->alg = 9; break;
         case NID_MLDSA87: info->alg = 10; break;
@@ -499,8 +620,7 @@ static int key_info(const EVP_PKEY *key, awslc_key_info *info) {
       return 1;
     }
     case EVP_PKEY_KEM: {
-      size_t n = 0;
-      switch (EVP_PKEY_kem_get_type(key)) {
+      switch (mlkem_type(key)) {
         case NID_MLKEM512: info->alg = 5; info->bits = 512; info->size = 768; break;
         case NID_MLKEM768: info->alg = 6; info->bits = 768; info->size = 1088; break;
         case NID_MLKEM1024: info->alg = 7; info->bits = 1024; info->size = 1568; break;
@@ -508,15 +628,7 @@ static int key_info(const EVP_PKEY *key, awslc_key_info *info) {
           OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
           return 0;
       }
-      // AWS-LC's raw-private getter answers a size query before it looks for the secret key, so it cannot tell
-      // a public key. The seed getter checks the secret key first: NOT_A_PRIVATE_KEY for a public key, and
-      // OPERATION_NOT_SUPPORTED for a private key held without its seed (parsed from the expandedKey form).
-      if (EVP_PKEY_get_private_seed(key, NULL, &n) == 1) {
-        info->priv = 1;
-      } else {
-        uint32_t e = ERR_peek_last_error();
-        info->priv = ERR_GET_LIB(e) == ERR_LIB_EVP && ERR_GET_REASON(e) == EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE;
-      }
+      info->priv = mlkem_has_private(key);
       ERR_clear_error();
       return 1;
     }
@@ -637,6 +749,51 @@ out:
   AWSLC_END(res);
 }
 
+// mlkem_complete (D-18 item 4, both flavours) gives an ML-KEM private key parsed without its public half
+// the encapsulation key. The FIPS module's PKCS#8 decoder sets only the secret key, and then cannot marshal
+// SPKI. FIPS 203 puts ek inside dk: ek = dk[384k : 768k+32]. The shim builds a new key from both halves with
+// EVP_PKEY_kem_new_raw_key and requires the module's pair check (EVP_PKEY_kem_check_key) to pass; then *k is
+// replaced. The copy of dk is a stack buffer, wiped on every path (R4). Any other key is left as it is.
+// This is passthrough work (D-12): no indicator is read.
+static int mlkem_complete(EVP_PKEY **k) {
+  if (EVP_PKEY_id(*k) != EVP_PKEY_KEM) {
+    return 1;
+  }
+  int nid = mlkem_type(*k);
+  size_t kk;
+  switch (nid) {
+    case NID_MLKEM512: kk = 2; break;
+    case NID_MLKEM768: kk = 3; break;
+    case NID_MLKEM1024: kk = 4; break;
+    default:
+      OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
+      return 0;
+  }
+  uint8_t ek[1568];
+  size_t eklen = sizeof(ek);
+  if (EVP_PKEY_get_raw_public_key(*k, ek, &eklen) == 1) {
+    return 1;  // the public half is set (v5.18.0 derives it on parse)
+  }
+  ERR_clear_error();
+  uint8_t dk[3168];
+  size_t dklen = sizeof(dk);
+  EVP_PKEY *full = NULL;
+  int ok = 0;
+  if (EVP_PKEY_get_raw_private_key(*k, dk, &dklen) == 1 && dklen == 768 * kk + 96) {
+    full = EVP_PKEY_kem_new_raw_key(nid, dk + 384 * kk, 384 * kk + 32, dk, dklen);
+    ok = full != NULL && EVP_PKEY_kem_check_key(full) == 1;
+  }
+  OPENSSL_cleanse(dk, sizeof(dk));
+  if (!ok) {
+    EVP_PKEY_free(full);
+    OPENSSL_PUT_ERROR(EVP, EVP_R_DECODE_ERROR);
+    return 0;
+  }
+  EVP_PKEY_free(*k);
+  *k = full;
+  return 1;
+}
+
 awslc_res awslc_parse_pkcs8(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_key_info *info) {
   AWSLC_BEGIN(res);
   CBS cbs;
@@ -652,7 +809,7 @@ awslc_res awslc_parse_pkcs8(const uint8_t *p, size_t n, EVP_PKEY **out, awslc_ke
     OPENSSL_PUT_ERROR(EVP, EVP_R_DECODE_ERROR);  // trailing bytes
     goto out;
   }
-  if (finish_key(&k, out, info)) {
+  if (mlkem_complete(&k) && finish_key(&k, out, info)) {
     res.rc = AWSLC_OK;
   }
 out:
@@ -782,10 +939,10 @@ out:
 // has no seed (one parsed from the expanded-only form), OCTET STRING expandedKey, as OpenSSL re-emits such a
 // key. The seed and the expanded key are written straight into the CBB's buffer, with no other copy.
 // AWS-LC's own EVP_marshal_private_key writes the seed-only form, which OpenSSL does not emit by default.
+// In the FIPS flavour the module has no seed getter, so every key takes the expanded-only form (D-18 item 3).
 static int marshal_mldsa(CBB *out, const EVP_PKEY *key) {
   size_t seedlen = 0, privlen = 0;
-  int have_seed = EVP_PKEY_get_private_seed(key, NULL, &seedlen) == 1;
-  ERR_clear_error();
+  int have_seed = mldsa_seed_len(key, &seedlen);
   if (EVP_PKEY_get_raw_private_key(key, NULL, &privlen) != 1) {
     return 0;
   }
@@ -794,7 +951,7 @@ static int marshal_mldsa(CBB *out, const EVP_PKEY *key) {
   size_t n;
   if (!CBB_add_asn1(out, &pkcs8, CBS_ASN1_SEQUENCE) || !CBB_add_asn1_uint64(&pkcs8, 0) ||
       !CBB_add_asn1(&pkcs8, &algorithm, CBS_ASN1_SEQUENCE) ||
-      !OBJ_nid2cbb(&algorithm, EVP_PKEY_pqdsa_get_type(key)) ||
+      !OBJ_nid2cbb(&algorithm, mldsa_type(key)) ||
       !CBB_add_asn1(&pkcs8, &pk, CBS_ASN1_OCTETSTRING)) {
     return 0;
   }
@@ -805,7 +962,7 @@ static int marshal_mldsa(CBB *out, const EVP_PKEY *key) {
       return 0;
     }
     n = seedlen;
-    if (EVP_PKEY_get_private_seed(key, dst, &n) != 1 || n != seedlen) {
+    if (!mldsa_get_seed(key, dst, &n) || n != seedlen) {
       return 0;
     }
     inner = &seq;
@@ -935,7 +1092,7 @@ static int apply_sign_opts(EVP_PKEY_CTX *pctx, int id, const awslc_sign_opts *o)
            EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, mgf1);
   }
   if (o->context != NULL && (id == EVP_PKEY_ED25519PH || id == EVP_PKEY_PQDSA)) {
-    return EVP_PKEY_CTX_set1_signature_context_string(pctx, o->context, o->context_len);
+    return set_sig_context(pctx, id, o->context, o->context_len);
   }
   return 1;
 }
@@ -1432,6 +1589,25 @@ static void cmac_free(CMAC_CTX *c) {
   CMAC_CTX_free(c);
 }
 
+// awslc_hmac is the C object behind an HMAC MAC (D-18 item 5): work takes the message; tmpl is keyed once in
+// awslc_mac_new and never written to again, and Reset copies it over work. Neither the module nor v5.18.0 can
+// re-key an HMAC_CTX from a NULL key in every state (the FIPS module keys it from an empty key once data has
+// been added), so Reset never calls HMAC_Init_ex. Go keeps no copy of the key: tmpl holds only the pads.
+typedef struct {
+  HMAC_CTX work;
+  HMAC_CTX tmpl;
+} awslc_hmac;
+
+static void hmac_free(awslc_hmac *h) {
+  if (h == NULL) {
+    return;
+  }
+  HMAC_CTX_cleanup(&h->work);  // cleanses the whole struct: key pads and state
+  HMAC_CTX_cleanup(&h->tmpl);
+  OPENSSL_cleanse(h, sizeof(*h));
+  OPENSSL_free(h);
+}
+
 awslc_res awslc_mac_new(int kind, int alg, const uint8_t *key, size_t keylen, void **out, size_t *size,
                         size_t *block) {
   AWSLC_BEGIN(res);
@@ -1439,20 +1615,26 @@ awslc_res awslc_mac_new(int kind, int alg, const uint8_t *key, size_t keylen, vo
   res.rc = AWSLC_FAIL;
   if (kind == AWSLC_MAC_HMAC) {
     const EVP_MD *md = awslc_digest(alg);
-    HMAC_CTX *ctx = NULL;
+    awslc_hmac *h = NULL;
     if (md == NULL || (EVP_MD_flags(md) & EVP_MD_FLAG_XOF)) {
       goto out;
     }
-    ctx = HMAC_CTX_new();
+    h = OPENSSL_malloc(sizeof(*h));
+    if (h == NULL) {
+      goto out;
+    }
+    HMAC_CTX_init(&h->work);
+    HMAC_CTX_init(&h->tmpl);
     // A zero-length key is passed as a non-NULL pointer: HMAC_Init_ex reads NULL as "reuse the old key".
     static const uint8_t empty = 0;
-    if (ctx == NULL || !HMAC_Init_ex(ctx, keylen > 0 ? key : &empty, keylen, md, NULL)) {
-      HMAC_CTX_free(ctx);  // HMAC_CTX_cleanup cleanses the whole struct
+    if (!HMAC_Init_ex(&h->tmpl, keylen > 0 ? key : &empty, keylen, md, NULL) ||
+        !HMAC_CTX_copy_ex(&h->work, &h->tmpl)) {
+      hmac_free(h);
       goto out;
     }
     *size = EVP_MD_size(md);
     *block = EVP_MD_block_size(md);
-    *out = ctx;
+    *out = h;
   } else if (kind == AWSLC_MAC_CMAC) {
     const EVP_CIPHER *c = mac_cmac_cipher(alg);
     CMAC_CTX *ctx = NULL;
@@ -1479,7 +1661,7 @@ awslc_res awslc_mac_update(int kind, void *ctx, const uint8_t *p, size_t n) {
   AWSLC_BEGIN(res);
   int ok = 0;
   if (kind == AWSLC_MAC_HMAC) {
-    ok = HMAC_Update((HMAC_CTX *)ctx, p, n);
+    ok = HMAC_Update(&((awslc_hmac *)ctx)->work, p, n);
   } else if (kind == AWSLC_MAC_CMAC) {
     ok = CMAC_Update((CMAC_CTX *)ctx, p, n);
   }
@@ -1497,7 +1679,7 @@ awslc_res awslc_mac_sum(int kind, const void *ctx, uint8_t *out, size_t cap) {
     HMAC_CTX tmp;
     HMAC_CTX_init(&tmp);
     unsigned int len = 0;
-    if (HMAC_CTX_copy_ex(&tmp, (const HMAC_CTX *)ctx) && HMAC_Final(&tmp, out, &len)) {
+    if (HMAC_CTX_copy_ex(&tmp, &((const awslc_hmac *)ctx)->work) && HMAC_Final(&tmp, out, &len)) {
       res.outlen = len;
       res.rc = AWSLC_OK;
     }
@@ -1519,9 +1701,10 @@ awslc_res awslc_mac_reset(int kind, void *ctx) {
   AWSLC_BEGIN(res);
   int ok = 0;
   if (kind == AWSLC_MAC_HMAC) {
-    // F-04: a NULL key with the same (NULL) digest reuses the installed key (crypto/fipsmodule/hmac/hmac.c,
-    // HMAC_Init_ex); TestMACResetKeepsKey checks it against RFC 4231.
-    ok = HMAC_Init_ex((HMAC_CTX *)ctx, NULL, 0, NULL, NULL);
+    // D-18 item 5, both flavours: copy the keyed template over the working ctx (HMAC_CTX_copy_ex, the call
+    // Sum uses), never HMAC_Init_ex with a NULL key; TestMACResetKeepsKey checks it against RFC 4231 (F-70).
+    awslc_hmac *h = (awslc_hmac *)ctx;
+    ok = HMAC_CTX_copy_ex(&h->work, &h->tmpl);
   } else if (kind == AWSLC_MAC_CMAC) {
     ok = CMAC_Reset((CMAC_CTX *)ctx);
   }
@@ -1534,7 +1717,7 @@ void awslc_mac_free(int kind, void *ctx) {
     return;
   }
   if (kind == AWSLC_MAC_HMAC) {
-    HMAC_CTX_free((HMAC_CTX *)ctx);
+    hmac_free((awslc_hmac *)ctx);  // cleanses both ctxs
   } else if (kind == AWSLC_MAC_CMAC) {
     cmac_free((CMAC_CTX *)ctx);  // overwrites the AES key schedule, then CMAC_CTX_free
   }

@@ -148,10 +148,26 @@ func TestSignOptionsRejectsInapplicableOptions(t *testing.T) {
 
 // TestSignContextLengthLimit: a context of more than 255 bytes, and one of math.MaxInt32+1 bytes, is refused
 // in Go before the shim (R8, R13); 255 bytes signs. The huge context is a sparse read-only mapping that is
-// never touched, not a 2 GiB allocation.
+// never touched, not a 2 GiB allocation. In the FIPS flavour an ML-DSA context within the limit is refused
+// with ErrUnavailable before any cgo call (D-18 item 2), and the over-limit contexts keep their errors.
 func TestSignContextLengthLimit(t *testing.T) {
 	k := genKey(t, MLDSA65)
-	if _, err := k.Sign([]byte("m"), &SignOptions{Context: bytes.Repeat([]byte{1}, 255)}); err != nil {
+	if fipsBuild {
+		for _, n := range []int{1, 255} {
+			before := runtime.NumCgoCall()
+			_, err := k.Sign([]byte("m"), &SignOptions{Context: bytes.Repeat([]byte{1}, n)})
+			verr := k.Verify([]byte("m"), []byte("s"), &SignOptions{Context: bytes.Repeat([]byte{1}, n)})
+			if c := runtime.NumCgoCall() - before; c != 0 {
+				t.Errorf("FIPS flavour, %d-byte context: %d cgo calls, want 0", n, c)
+			}
+			if !errors.Is(err, ErrUnavailable) || !errors.Is(verr, ErrUnavailable) {
+				t.Fatalf("FIPS flavour, %d-byte ML-DSA context: Sign %v, Verify %v; want ErrUnavailable (D-18 item 2)", n, err, verr)
+			}
+		}
+		if _, err := k.Sign([]byte("m"), &SignOptions{Context: []byte{}}); err != nil {
+			t.Fatalf("FIPS flavour: a set, empty context: %v", err)
+		}
+	} else if _, err := k.Sign([]byte("m"), &SignOptions{Context: bytes.Repeat([]byte{1}, 255)}); err != nil {
 		t.Fatalf("255-byte context rejected: %v", err)
 	}
 	for _, n := range []int{256, 1000} {
@@ -477,7 +493,7 @@ func TestMLDSAFIPS204KAT(t *testing.T) {
 		}
 		return b
 	}
-	var ver, gen, pass, fail int
+	var ver, gen, pass, fail, refused int
 	for _, c := range v.Cases {
 		alg := algs[c.ParameterSet]
 		pk, err := Default.ParseRawPublicKey(alg, h(c.Pk))
@@ -485,6 +501,37 @@ func TestMLDSAFIPS204KAT(t *testing.T) {
 			t.Fatalf("tg %d tc %d: ParseRawPublicKey: %v", c.TgID, c.TcID, err)
 		}
 		opts := &SignOptions{Context: h(c.Context)}
+		if fipsBuild && len(opts.Context) > 0 {
+			// D-18 item 2: the FIPS module signs and verifies ML-DSA with an empty context only, so a case
+			// with a context is refused before any cgo call, for sigVer and sigGen alike.
+			var sk *Key
+			if c.Kind == "sigGen" {
+				if sk, err = Default.ParseRawPrivateKey(alg, h(c.Sk)); err != nil {
+					t.Fatalf("sigGen tg %d tc %d: ParseRawPrivateKey: %v", c.TgID, c.TcID, err)
+				}
+			}
+			before := runtime.NumCgoCall()
+			if err := pk.Verify(h(c.Message), h(c.Signature), opts); !errors.Is(err, ErrUnavailable) {
+				t.Errorf("%s tg %d tc %d: FIPS flavour, Verify with a %d-byte context: %v, want ErrUnavailable", c.Kind, c.TgID, c.TcID, len(opts.Context), err)
+			}
+			if sk != nil {
+				if _, err := sk.Sign(h(c.Message), opts); !errors.Is(err, ErrUnavailable) {
+					t.Errorf("sigGen tg %d tc %d: FIPS flavour, Sign with a %d-byte context: %v, want ErrUnavailable", c.TgID, c.TcID, len(opts.Context), err)
+				}
+			}
+			if n := runtime.NumCgoCall() - before; n != 0 {
+				t.Errorf("%s tg %d tc %d: FIPS flavour: %d cgo calls before the context was refused, want 0", c.Kind, c.TgID, c.TcID, n)
+			}
+			if sk != nil {
+				sk.Close()
+				gen++
+			} else {
+				ver++
+			}
+			refused++
+			pk.Close()
+			continue
+		}
 		err = pk.Verify(h(c.Message), h(c.Signature), opts)
 		switch {
 		case c.Kind == "sigVer" && c.TestPassed:
@@ -524,6 +571,15 @@ func TestMLDSAFIPS204KAT(t *testing.T) {
 	}
 	if ver != 45 || gen != 18 {
 		t.Fatalf("%d sigVer and %d sigGen cases, want 45 and 18", ver, gen)
+	}
+	if fipsBuild {
+		// 59 of the 63 cases have a context (the vector file); the 4 with an empty one run in full.
+		if refused != 59 || pass != 0 || fail != 4 {
+			t.Errorf("FIPS flavour: %d cases with a context refused, %d valid and %d invalid sigVer run; want 59, 0 and 4 (the vector file)", refused, pass, fail)
+		}
+		t.Logf("FIPS 204 ACVP, FIPS flavour: %d cases with a context refused with ErrUnavailable (D-18 item 2); %d with an empty context run (%d valid, %d invalid sigVer)",
+			refused, ver+gen-refused, pass, fail)
+		return
 	}
 	t.Logf("FIPS 204 ACVP: %d sigVer (%d valid, %d invalid) and %d sigGen cases", ver, pass, fail, gen)
 }

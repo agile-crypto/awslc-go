@@ -7,9 +7,14 @@
 #   cgocheck2   all tests under the deep cgo pointer checker
 #   nocgo       build, vet and test the CGO_ENABLED=0 configuration
 #   api-parity  fail if the cgo and CGO_ENABLED=0 builds of ./awslc export different APIs
-#   done-when   run the tests the Done-when lines of E1-1 to E1-4 name, and fail unless each one reports PASS
+#   done-when   run the tests the Done-when lines of E1-1 to E1-5 name, and fail unless each one reports PASS
 #   vet         go vet
 #   fmt-check   fail if any Go source is not gofmt'd
+#
+# Flavours: FLAVOUR=default (the default) links the symbol-prefixed AWS-LC v5.18.0; FLAVOUR=fips links the
+# AWS-LC FIPS 4.0.0 module and adds -tags=awslc_fips to every go command. Each flavour has its own archive
+# prefix (so its own include path) and its own GOCACHE: Go's cgo cache kept one archive's object behind an
+# include path whose headers had changed (DESIGN 6.2). scripts/ci.sh sets FLAVOUR from AWSLC_FLAVOUR.
 #
 # The AWS-LC archive comes from scripts/build-awslc.sh. Its awslc-go.pc goes first on PKG_CONFIG_PATH; the
 # system path stays after it, so ossl-go (internal/colink) still finds OpenSSL's libcrypto.
@@ -18,28 +23,41 @@
 
 .DEFAULT_GOAL := help
 
+FLAVOUR ?= default
+CACHE_HOME := $(or $(XDG_CACHE_HOME),$(HOME)/.cache)
+ifeq ($(FLAVOUR),default)
 AWSLC_TAG := $(shell sed -n 's/^AWSLC_TAG=//p' AWSLC_VERSION)
-AWSLC_PREFIX ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/awslc-go/$(AWSLC_TAG)-default
+AWSLC_PREFIX ?= $(CACHE_HOME)/awslc-go/$(AWSLC_TAG)-default
+else ifeq ($(FLAVOUR),fips)
+AWSLC_FIPS_COMMIT := $(shell sed -n 's/^AWSLC_FIPS_COMMIT=//p' AWSLC_VERSION)
+AWSLC_PREFIX ?= $(CACHE_HOME)/awslc-go/fips-$(shell echo $(AWSLC_FIPS_COMMIT) | cut -c1-8)
+export GOFLAGS := $(strip $(GOFLAGS) -tags=awslc_fips)
+else
+$(error FLAVOUR must be default or fips, not '$(FLAVOUR)')
+endif
+export GOCACHE := $(CACHE_HOME)/awslc-go/gocache-$(FLAVOUR)
 
 export PKG_CONFIG_PATH := $(AWSLC_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
 
 help: ## Show the targets
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*##/ { printf "  %-12s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@echo "  FLAVOUR      = $(FLAVOUR)"
 	@echo "  AWSLC_PREFIX = $(AWSLC_PREFIX)"
+	@echo "  GOCACHE      = $(GOCACHE)"
 
 build: ## Compile every package
 	go build ./...
 
 test-race: ## Run all tests with the race detector
-	go test -race -count=1 ./...
+	go test -race -count=1 $(TESTFLAGS) ./...
 
 cgocheck2: ## Run all tests under the deep cgo pointer checker
-	GOEXPERIMENT=cgocheck2 go test -count=1 ./...
+	GOEXPERIMENT=cgocheck2 go test -count=1 $(TESTFLAGS) ./...
 
 nocgo: ## Build, vet and test the CGO_ENABLED=0 configuration
 	CGO_ENABLED=0 go build ./...
 	CGO_ENABLED=0 go vet ./...
-	CGO_ENABLED=0 go test -count=1 ./...
+	CGO_ENABLED=0 go test -count=1 $(TESTFLAGS) ./...
 
 api-parity: ## Fail if the cgo and CGO_ENABLED=0 builds export different APIs
 	@# go doc -all lists the exported API of each build. Struct bodies are normalised: the cgo types have
@@ -69,8 +87,9 @@ fmt-check: ## Fail if any Go source is not gofmt'd
 	if [ -n "$$unformatted" ]; then echo "not gofmt'd:"; echo "$$unformatted"; exit 1; fi
 
 ci: fmt-check vet build test-race cgocheck2 nocgo api-parity done-when ## CI gate
+	@echo "ci: passed"
 
-# The tests the Done-when lines name: E1-1's, then E1-2's and E1-3's by step. done-when runs them by name, verbose, and
+# The tests the Done-when lines name: E1-1's, then E1-2's and E1-3's by step, then E1-4's and E1-5's. done-when runs them by name, verbose, and
 # fails unless each one reports "--- PASS", so the CI log of every architecture shows each of them ran and
 # passed (a renamed or skipped test fails the gate instead of silently dropping out).
 DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesDecoded \
@@ -108,14 +127,31 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestHybridKEMNotOffered TestKEMRoundTrip TestKEMRejectsSignatureOnlyKeys TestSignRejectsNonSigningKeys TestMLKEMFIPS203KAT \
 	TestWycheproofRSAOAEP TestWycheproofX25519 TestWycheproofECDH TestDeriveLockOrder TestAsymCgoCalls \
 	TestSecureExportRoundTrip TestWrappedExportIsRFC5649 TestUnwrapKeyIntoRejectsTampered \
-	TestSecureExportRejectsShortBuffer TestResidueSecureExport TestSecureExportCgoCalls
+	TestSecureExportRejectsShortBuffer TestResidueSecureExport TestSecureExportCgoCalls \
+	TestFIPSModeMatchesTag TestSelfTest TestCheckVersion TestNamesResolve
+
+# E1-5's FIPS-only tests (files with //go:build awslc_fips); the default flavour does not compile them.
+FIPS_DONE_WHEN_TESTS := TestFIPSModuleStaticallyLinked TestFIPSBinaryHasNoOpenSSL
+
+# The tests the FIPS flavour does not compile: every test in a //go:build !awslc_fips file, as scripts/ci.sh
+# lists them (not applicable, never skipped). The FIPS done-when list is DONE_WHEN_TESTS without them, plus
+# the FIPS-only tests; internal/colink has no file in the FIPS build, so its package is left out too.
+ifeq ($(FLAVOUR),fips)
+NOT_APPLICABLE := $(shell scripts/ci.sh --list-left-out fips | awk '/^  .*: Test/ { print $$2 }')
+DONE_WHEN_RUN := $(filter-out $(NOT_APPLICABLE),$(DONE_WHEN_TESTS)) $(FIPS_DONE_WHEN_TESTS)
+DONE_WHEN_PKGS := ./awslc ./internal/differential
+else
+DONE_WHEN_RUN := $(DONE_WHEN_TESTS)
+DONE_WHEN_PKGS := ./awslc ./internal/colink ./internal/differential
+endif
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed
 	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \
-	re=$$(echo $(DONE_WHEN_TESTS) | sed 's/ /|/g'); \
-	go test -race -count=1 -v -run "^($$re)$$" ./awslc ./internal/colink ./internal/differential > "$$out" 2>&1 || { cat "$$out"; exit 1; }; \
-	missing=0; for t in $(DONE_WHEN_TESTS); do \
-		if grep -q -- "^--- PASS: $$t " "$$out"; then echo "done-when: $$t PASS ($$(go env GOOS)/$$(go env GOARCH))"; \
+	re=$$(echo $(DONE_WHEN_RUN) | sed 's/ /|/g'); \
+	go test -race -count=1 -v -run "^($$re)$$" $(DONE_WHEN_PKGS) > "$$out" 2>&1 || { cat "$$out"; exit 1; }; \
+	missing=0; for t in $(DONE_WHEN_RUN); do \
+		if grep -q -- "^--- PASS: $$t " "$$out"; then echo "done-when: $$t PASS ($(FLAVOUR) flavour, $$(go env GOOS)/$$(go env GOARCH))"; \
 		else echo "done-when: $$t did not report PASS"; missing=1; fi; \
 	done; \
+	for t in $(NOT_APPLICABLE); do echo "done-when: $$t not applicable in the $(FLAVOUR) flavour (a !awslc_fips file)"; done; \
 	if [ $$missing -ne 0 ]; then cat "$$out"; exit 1; fi

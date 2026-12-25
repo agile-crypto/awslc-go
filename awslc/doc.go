@@ -5,7 +5,8 @@
 // # Build
 //
 // scripts/build-awslc.sh builds the archive and an awslc-go.pc pkg-config file; put its directory first on
-// PKG_CONFIG_PATH. The default flavour is the non-FIPS, prefixed build. A build without cgo
+// PKG_CONFIG_PATH. The default flavour is the non-FIPS, prefixed build. The FIPS flavour (build tag
+// awslc_fips, see "FIPS flavour" below) links the AWS-LC FIPS 4.0.0 module instead. A build without cgo
 // (CGO_ENABLED=0) compiles the same API, and every operation returns ErrUnavailable.
 //
 // # Rules the binding follows
@@ -127,4 +128,27 @@
 //     refuses the name (AWS-LC has it in TLS only, not at the EVP level).
 //
 // Each refusal happens in Go, before any call into AWS-LC, and writes nothing.
+//
+// # FIPS flavour
+//
+// Built with -tags awslc_fips, the package links the AWS-LC 4 Cryptographic Module (static), FIPS 140-3
+// certificate #5596, that `AWSLC_FLAVOUR=fips scripts/build-awslc.sh` builds exactly as its Security Policy
+// says: AWS-LC FIPS 4.0.0, commit 1276fc7d of the fips-2025-09-12-lts branch, unprefixed. FIPS reports
+// true, and Version and BuildVersion are "AWS-LC FIPS 4.0.0". Its symbols are not prefixed, so a binary of
+// this flavour must not also link ossl-go or OpenSSL. One flavour per binary.
+//
+// The API is the same in both flavours. It differs in these places:
+//
+//  1. ML-DSA signatures take no context. Sign, Verify, NewSigner and NewVerifier on an ML-DSA key with a
+//     non-empty SignOptions.Context return ErrUnavailable: the module signs ML-DSA with an empty context
+//     only. A context longer than 255 bytes keeps its own error, and Ed25519ph keeps its context.
+//  2. ML-DSA PKCS#8 is the expanded-key-only form. MarshalPKCS8, MarshalPKCS8PEM, MarshalPrivateKeyInto and
+//     MarshalPrivateKeyWrapped of an ML-DSA key write a privateKey that holds the expanded key only (OpenSSL
+//     3.5 reads this form, and re-emits it for a key that has no seed), 38 bytes shorter than the default
+//     flavour's seed and expanded key form: the module has no seed getter. The parsers still take all
+//     three forms.
+//  3. ChaCha20-Poly1305 is not offered. NewAEAD and NewAEADFromSecure return ErrUnavailable for it: the
+//     module does not approve it.
+//
+// Each refusal happens in Go, before any call into the module.
 package awslc
