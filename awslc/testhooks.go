@@ -861,27 +861,33 @@ func testKEMSetter(ec *Key, dg []byte) (setter, raw, usedOK int, sig []byte, err
 	return int(s), int(r), int(u), buf[:n], err
 }
 
+// kemShimResult is what testKEMShims saw: each shim's error and outlen, and whether either wrote output.
+type kemShimResult struct {
+	encErr, decErr error
+	encOut, decOut int
+	wrote          bool
+}
+
 // testKEMShims calls the encapsulate and decapsulate shims on k directly, skipping Go's key-type check
-// (F-67), into buffers filled with 0xAA. It returns each shim's error and outlen, and whether either wrote
-// into its output buffers.
-func testKEMShims(k *Key) (encErr error, encOut int, decErr error, decOut int, wrote bool) {
+// (F-67), into buffers filled with 0xAA.
+func testKEMShims(k *Key) (r kemShimResult) {
 	ct := bytes.Repeat([]byte{0xAA}, 2048)
 	ss := bytes.Repeat([]byte{0xAA}, 64)
 	ss2 := bytes.Repeat([]byte{0xAA}, 64)
 	_ = k.use(func(p *C.EVP_PKEY) error {
 		var sslen C.size_t
 		res := C.awslc_kem_encapsulate(p, cbytes(ct), C.size_t(len(ct)), cbytes(ss), C.size_t(len(ss)), &sslen)
-		encErr, encOut = resultError("testKEMShims(encapsulate)", &res), int(res.outlen)
+		r.encErr, r.encOut = resultError("testKEMShims(encapsulate)", &res), int(res.outlen)
 		in := make([]byte, 32)
 		res = C.awslc_kem_decapsulate(p, cbytes(in), C.size_t(len(in)), cbytes(ss2), C.size_t(len(ss2)))
-		decErr, decOut = resultError("testKEMShims(decapsulate)", &res), int(res.outlen)
+		r.decErr, r.decOut = resultError("testKEMShims(decapsulate)", &res), int(res.outlen)
 		return nil
 	})
 	// A failed shim wipes its buffers, so "wrote" is anything other than the 0xAA fill or the wipe's zeros.
 	for _, b := range [][]byte{ct, ss, ss2} {
 		for _, x := range b {
 			if x != 0xAA && x != 0 {
-				wrote = true
+				r.wrote = true
 			}
 		}
 	}

@@ -506,7 +506,8 @@ func TestX25519KEMUnavailable(t *testing.T) {
 	defer pub.Close()
 	kemUnavailable(t, pub, k, 32)
 
-	encErr, encOut, decErr, decOut, wrote := testKEMShims(k)
+	r := testKEMShims(k)
+	encErr, encOut, decErr, decOut, wrote := r.encErr, r.encOut, r.decErr, r.decOut, r.wrote
 	for _, r := range []struct {
 		op     string
 		err    error
