@@ -428,10 +428,100 @@ static int awslc_test_id_ed448(void) { return EVP_PKEY_ED448; }
 static int awslc_test_id_x448(void) { return EVP_PKEY_X448; }
 static int awslc_test_id_ec(void) { return EVP_PKEY_EC; }
 static int awslc_test_id_rsa(void) { return EVP_PKEY_RSA; }
+
+// ---- KEM (asym.go) ----
+
+#include <openssl/experimental/kem_deterministic_api.h>
+
+// awslc_test_kemsetter is awslc_test_pqsetter for the KEM setter (R18, F-08): awslc_pctx_kem_set_params on
+// an EC P-256 sign ctx or an RSA keygen ctx must fail and leave the ctx working; *raw is AWS-LC's unchecked
+// EVP_PKEY_CTX_kem_set_params on a second ctx of the same kind.
+static awslc_res awslc_test_kemsetter(int id, EVP_PKEY *eckey, const uint8_t *dg, size_t dglen, uint8_t *sig,
+                                      size_t *siglen, int *setter, int *raw, int *used_ok) {
+  AWSLC_BEGIN(res);
+  awslc_pctx p = {NULL, 0};
+  EVP_PKEY_CTX *other = NULL;
+  EVP_PKEY *k = NULL;
+  *setter = *raw = *used_ok = -1;
+  res.rc = AWSLC_FAIL;
+  if (id == EVP_PKEY_EC) {
+    if (!awslc_pctx_new_key(&p, eckey) || !EVP_PKEY_sign_init(p.ctx) ||
+        !EVP_PKEY_CTX_set_signature_md(p.ctx, EVP_sha256())) goto out;
+    other = EVP_PKEY_CTX_new(eckey, NULL);
+    if (other == NULL || !EVP_PKEY_sign_init(other)) goto out;
+  } else {
+    if (!awslc_pctx_new_id(&p, EVP_PKEY_RSA) || !EVP_PKEY_keygen_init(p.ctx) ||
+        !EVP_PKEY_CTX_set_rsa_keygen_bits(p.ctx, 2048)) goto out;
+    other = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    if (other == NULL || !EVP_PKEY_keygen_init(other)) goto out;
+  }
+  *setter = awslc_pctx_kem_set_params(&p, NID_MLKEM768);
+  ERR_clear_error();
+  *raw = EVP_PKEY_CTX_kem_set_params(other, NID_MLKEM768);  // F-08: on a keyless ctx, 1 and ctx->data overwritten
+  ERR_clear_error();
+  if (*setter == 1) {
+    *used_ok = 0;  // the ctx may be overwritten; using it may not end
+  } else if (id == EVP_PKEY_EC) {
+    *used_ok = EVP_PKEY_sign(p.ctx, sig, siglen, dg, dglen);
+  } else {
+    *used_ok = EVP_PKEY_keygen(p.ctx, &k) == 1 && EVP_PKEY_bits(k) == 2048;
+  }
+  res.rc = AWSLC_OK;
+out:
+  EVP_PKEY_free(k);
+  EVP_PKEY_CTX_free(other);
+  awslc_pctx_free(&p);
+  AWSLC_END(res);
+}
+
+// awslc_test_mlkem_keygen generates ML-KEM key nid deterministically from the 64-byte seed d||z (FIPS 203
+// ML-KEM.KeyGen_internal) and writes its encapsulation key to ek, its decapsulation key to dk and its PKCS#8
+// (AWS-LC's seed form) to der, with their lengths.
+static awslc_res awslc_test_mlkem_keygen(int nid, const uint8_t *seed, size_t seedlen, uint8_t *ek, size_t *eklen,
+                                         uint8_t *dk, size_t *dklen, uint8_t *der, size_t *derlen) {
+  AWSLC_BEGIN(res);
+  awslc_pctx p = {NULL, 0};
+  EVP_PKEY *k = NULL;
+  CBB cbb;
+  uint8_t *buf = NULL;
+  size_t n = 0;
+  CBB_zero(&cbb);
+  res.rc = AWSLC_FAIL;
+  if (!awslc_pctx_new_id(&p, EVP_PKEY_KEM) || !EVP_PKEY_keygen_init(p.ctx) || !awslc_pctx_kem_set_params(&p, nid) ||
+      !EVP_PKEY_keygen_deterministic(p.ctx, &k, seed, &seedlen) || !EVP_PKEY_get_raw_public_key(k, ek, eklen) ||
+      !EVP_PKEY_get_raw_private_key(k, dk, dklen) || !CBB_init(&cbb, 128) || !EVP_marshal_private_key(&cbb, k) ||
+      !CBB_finish(&cbb, &buf, &n) || n > *derlen) {
+    goto out;
+  }
+  memcpy(der, buf, n);
+  *derlen = n;
+  res.rc = AWSLC_OK;
+out:
+  CBB_cleanup(&cbb);
+  OPENSSL_free(buf);
+  EVP_PKEY_free(k);
+  awslc_pctx_free(&p);
+  AWSLC_END(res);
+}
+
+// awslc_test_mlkem_encaps encapsulates under key deterministically with the 32-byte m (FIPS 203
+// ML-KEM.Encaps_internal).
+static awslc_res awslc_test_mlkem_encaps(EVP_PKEY *key, const uint8_t *m, size_t mlen, uint8_t *ct, size_t *ctlen,
+                                         uint8_t *ss, size_t *sslen) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, NULL);
+  res.rc = AWSLC_FAIL;
+  if (ctx != NULL && EVP_PKEY_encapsulate_deterministic(ctx, ct, ctlen, ss, sslen, m, &mlen)) {
+    res.rc = AWSLC_OK;
+  }
+  EVP_PKEY_CTX_free(ctx);
+  AWSLC_END(res);
+}
 */
 import "C"
 
 import (
+	"bytes"
 	"os"
 	"syscall"
 	"unsafe"
@@ -748,4 +838,80 @@ func testSecp256k1(msg []byte) bool {
 // testEd448X448 reports whether EVP_PKEY_CTX_new_id gives a ctx for Ed448 and for X448 (F-39).
 func testEd448X448() (ed448, x448 bool) {
 	return C.awslc_test_new_id(C.awslc_test_id_ed448()) == 1, C.awslc_test_new_id(C.awslc_test_id_x448()) == 1
+}
+
+// testKEMSetter runs awslc_test_kemsetter for an EC P-256 key (ec != nil, with a SHA-256 digest dg) or an
+// RSA keygen ctx (ec == nil).
+func testKEMSetter(ec *Key, dg []byte) (setter, raw, usedOK int, sig []byte, err error) {
+	var s, r, u C.int
+	buf := make([]byte, 256)
+	n := C.size_t(len(buf))
+	run := func(id C.int, p *C.EVP_PKEY, d *C.uint8_t, dn C.size_t) {
+		res := C.awslc_test_kemsetter(id, p, d, dn, cbytes(buf), &n, &s, &r, &u)
+		err = resultError("testKEMSetter", &res)
+	}
+	if ec != nil {
+		_ = ec.use(func(p *C.EVP_PKEY) error {
+			run(C.awslc_test_id_ec(), p, cbytes(dg), C.size_t(len(dg)))
+			return nil
+		})
+	} else {
+		run(C.awslc_test_id_rsa(), nil, nil, 0)
+	}
+	return int(s), int(r), int(u), buf[:n], err
+}
+
+// testKEMShims calls the encapsulate and decapsulate shims on k directly, skipping Go's key-type check
+// (F-67), into buffers filled with 0xAA. It returns each shim's error and outlen, and whether either wrote
+// into its output buffers.
+func testKEMShims(k *Key) (encErr error, encOut int, decErr error, decOut int, wrote bool) {
+	ct := bytes.Repeat([]byte{0xAA}, 2048)
+	ss := bytes.Repeat([]byte{0xAA}, 64)
+	ss2 := bytes.Repeat([]byte{0xAA}, 64)
+	_ = k.use(func(p *C.EVP_PKEY) error {
+		var sslen C.size_t
+		res := C.awslc_kem_encapsulate(p, cbytes(ct), C.size_t(len(ct)), cbytes(ss), C.size_t(len(ss)), &sslen)
+		encErr, encOut = resultError("testKEMShims(encapsulate)", &res), int(res.outlen)
+		in := make([]byte, 32)
+		res = C.awslc_kem_decapsulate(p, cbytes(in), C.size_t(len(in)), cbytes(ss2), C.size_t(len(ss2)))
+		decErr, decOut = resultError("testKEMShims(decapsulate)", &res), int(res.outlen)
+		return nil
+	})
+	// A failed shim wipes its buffers, so "wrote" is anything other than the 0xAA fill or the wipe's zeros.
+	for _, b := range [][]byte{ct, ss, ss2} {
+		for _, x := range b {
+			if x != 0xAA && x != 0 {
+				wrote = true
+			}
+		}
+	}
+	return
+}
+
+// testMLKEMKeygenDeterministic generates an ML-KEM key of alg from the 64-byte seed d||z through
+// EVP_PKEY_keygen_deterministic and returns its ek, dk and PKCS#8.
+func testMLKEMKeygenDeterministic(alg KeyAlgorithm, seed []byte) (ek, dk, der []byte, err error) {
+	nid := map[KeyAlgorithm]C.int{MLKEM512: C.NID_MLKEM512, MLKEM768: C.NID_MLKEM768, MLKEM1024: C.NID_MLKEM1024}[alg]
+	ek, dk, der = make([]byte, 1568), make([]byte, 3168), make([]byte, 4096)
+	ekl, dkl, derl := C.size_t(len(ek)), C.size_t(len(dk)), C.size_t(len(der))
+	res := C.awslc_test_mlkem_keygen(nid, cbytes(seed), C.size_t(len(seed)), cbytes(ek), &ekl, cbytes(dk), &dkl,
+		cbytes(der), &derl)
+	if err = resultError("testMLKEMKeygenDeterministic", &res); err != nil {
+		return nil, nil, nil, err
+	}
+	return ek[:ekl], dk[:dkl], der[:derl], nil
+}
+
+// testMLKEMEncapsulateDeterministic encapsulates under k with the 32-byte m through
+// EVP_PKEY_encapsulate_deterministic.
+func testMLKEMEncapsulateDeterministic(k *Key, m []byte) (ct, ss []byte, err error) {
+	ct, ss = make([]byte, 1568), make([]byte, 32)
+	ctl, ssl := C.size_t(len(ct)), C.size_t(len(ss))
+	if uerr := k.use(func(p *C.EVP_PKEY) error {
+		res := C.awslc_test_mlkem_encaps(p, cbytes(m), C.size_t(len(m)), cbytes(ct), &ctl, cbytes(ss), &ssl)
+		return resultError("testMLKEMEncapsulateDeterministic", &res)
+	}); uerr != nil {
+		return nil, nil, uerr
+	}
+	return ct[:ctl], ss[:ssl], nil
 }

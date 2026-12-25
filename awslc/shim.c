@@ -491,6 +491,35 @@ static int key_info(const EVP_PKEY *key, awslc_key_info *info) {
       ERR_clear_error();
       return 1;
     }
+    case EVP_PKEY_X25519: {
+      size_t n = 0;
+      info->alg = 4;
+      info->priv = EVP_PKEY_get_raw_private_key(key, NULL, &n) == 1;  // checks has_private first
+      ERR_clear_error();
+      return 1;
+    }
+    case EVP_PKEY_KEM: {
+      size_t n = 0;
+      switch (EVP_PKEY_kem_get_type(key)) {
+        case NID_MLKEM512: info->alg = 5; info->bits = 512; info->size = 768; break;
+        case NID_MLKEM768: info->alg = 6; info->bits = 768; info->size = 1088; break;
+        case NID_MLKEM1024: info->alg = 7; info->bits = 1024; info->size = 1568; break;
+        default:
+          OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
+          return 0;
+      }
+      // AWS-LC's raw-private getter answers a size query before it looks for the secret key, so it cannot tell
+      // a public key. The seed getter checks the secret key first: NOT_A_PRIVATE_KEY for a public key, and
+      // OPERATION_NOT_SUPPORTED for a private key held without its seed (parsed from the expandedKey form).
+      if (EVP_PKEY_get_private_seed(key, NULL, &n) == 1) {
+        info->priv = 1;
+      } else {
+        uint32_t e = ERR_peek_last_error();
+        info->priv = ERR_GET_LIB(e) == ERR_LIB_EVP && ERR_GET_REASON(e) == EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE;
+      }
+      ERR_clear_error();
+      return 1;
+    }
     default:
       OPENSSL_PUT_ERROR(EVP, EVP_R_UNSUPPORTED_ALGORITHM);
       return 0;
@@ -532,6 +561,23 @@ int awslc_pctx_pqdsa_set_params(awslc_pctx *p, int nid) {
   return EVP_PKEY_CTX_pqdsa_set_params(p->ctx, nid);
 }
 
+int awslc_pctx_kem_set_params(awslc_pctx *p, int nid) {
+  if (p->ctx == NULL || p->id != EVP_PKEY_KEM) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+    return 0;
+  }
+  return EVP_PKEY_CTX_kem_set_params(p->ctx, nid);
+}
+
+static int mlkem_nid(int alg) {
+  switch (alg) {
+    case 5: return NID_MLKEM512;
+    case 6: return NID_MLKEM768;
+    case 7: return NID_MLKEM1024;
+    default: return NID_undef;
+  }
+}
+
 awslc_res awslc_key_generate(int alg, int curve, int rsabits, EVP_PKEY **out, awslc_key_info *info) {
   AWSLC_BEGIN(res);
   awslc_pctx p = {NULL, 0};
@@ -553,6 +599,15 @@ awslc_res awslc_key_generate(int alg, int curve, int rsabits, EVP_PKEY **out, aw
     }
     case 3:
       ok = awslc_pctx_new_id(&p, EVP_PKEY_ED25519) && EVP_PKEY_keygen_init(p.ctx);
+      break;
+    case 4:
+      ok = awslc_pctx_new_id(&p, EVP_PKEY_X25519) && EVP_PKEY_keygen_init(p.ctx);
+      break;
+    case 5:
+    case 6:
+    case 7:
+      ok = awslc_pctx_new_id(&p, EVP_PKEY_KEM) && EVP_PKEY_keygen_init(p.ctx) &&
+           awslc_pctx_kem_set_params(&p, mlkem_nid(alg));
       break;
     case 8:
     case 9:
@@ -1847,5 +1902,138 @@ awslc_res awslc_keywrap_run(const uint8_t *ks, int padded, int wrap, const uint8
   res.outlen = n;
   res.rc = AWSLC_OK;
 out:
+  AWSLC_END(res);
+}
+
+// ---- RSA-OAEP, KEM, key agreement ----
+//
+// Class service: each bracket holds the one EVP_PKEY_encrypt, EVP_PKEY_decrypt, EVP_PKEY_encapsulate,
+// EVP_PKEY_decapsulate or EVP_PKEY_derive call; the ctx is set up before it and freed after. Outputs go
+// straight into the caller's buffer and are wiped on failure.
+
+awslc_res awslc_oaep(EVP_PKEY *key, int decrypt, int md, int mgf1, uint8_t *label, size_t label_len,
+                     int *label_taken, const uint8_t *in, size_t inlen, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  const EVP_MD *m = awslc_digest(md), *g = awslc_digest(mgf1);
+  EVP_PKEY_CTX *ctx = NULL;
+  size_t n = cap;
+  int rc = 0;
+  *label_taken = 0;
+  res.rc = AWSLC_FAIL;
+  if (m == NULL || g == NULL || EVP_PKEY_id(key) != EVP_PKEY_RSA) {
+    OPENSSL_PUT_ERROR(EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE);
+    goto out;
+  }
+  ctx = EVP_PKEY_CTX_new(key, NULL);
+  if (ctx == NULL || !(decrypt ? EVP_PKEY_decrypt_init(ctx) : EVP_PKEY_encrypt_init(ctx)) ||
+      !EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) || !EVP_PKEY_CTX_set_rsa_oaep_md(ctx, m) ||
+      !EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, g)) {
+    goto out;
+  }
+  if (label != NULL) {
+    if (!EVP_PKEY_CTX_set0_rsa_oaep_label(ctx, label, label_len)) {
+      goto out;  // ownership stays with the caller's arena
+    }
+    *label_taken = 1;  // the ctx frees it now
+  }
+  if (decrypt) {
+    AWSLC_SERVICE(res, rc, EVP_PKEY_decrypt(ctx, out, &n, in, inlen));
+  } else {
+    AWSLC_SERVICE(res, rc, EVP_PKEY_encrypt(ctx, out, &n, in, inlen));
+  }
+  if (rc != 1 || n > cap) {
+    OPENSSL_cleanse(out, cap);
+    if (decrypt) {
+      // R15: a decryption failure carries no detail, so no entry can tell a bad padding from a wrong label.
+      ERR_clear_error();
+      res.rc = AWSLC_VERIFY_FAIL;
+    }
+    goto out;
+  }
+  res.outlen = n;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  EVP_PKEY_CTX_free(ctx);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_kem_encapsulate(EVP_PKEY *key, uint8_t *ct, size_t ctcap, uint8_t *ss, size_t sscap,
+                                size_t *sslen) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, NULL);
+  size_t ctlen = ctcap;
+  int rc = 0;
+  *sslen = sscap;
+  res.rc = AWSLC_FAIL;
+  if (ctx == NULL) {
+    goto out;
+  }
+  AWSLC_SERVICE(res, rc, EVP_PKEY_encapsulate(ctx, ct, &ctlen, ss, sslen));
+  if (rc != 1 || ctlen > ctcap || *sslen > sscap) {
+    OPENSSL_cleanse(ct, ctcap);
+    OPENSSL_cleanse(ss, sscap);
+    *sslen = 0;
+    goto out;
+  }
+  res.outlen = ctlen;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  EVP_PKEY_CTX_free(ctx);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_kem_decapsulate(EVP_PKEY *key, const uint8_t *ct, size_t ctlen, uint8_t *ss, size_t sscap) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, NULL);
+  size_t n = sscap;
+  int rc = 0;
+  res.rc = AWSLC_FAIL;
+  if (ctx == NULL) {
+    goto out;
+  }
+  AWSLC_SERVICE(res, rc, EVP_PKEY_decapsulate(ctx, ss, &n, ct, ctlen));
+  if (rc != 1 || n > sscap) {
+    OPENSSL_cleanse(ss, sscap);
+    goto out;
+  }
+  res.outlen = n;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  EVP_PKEY_CTX_free(ctx);
+  AWSLC_END(res);
+}
+
+awslc_res awslc_derive(EVP_PKEY *key, EVP_PKEY *peer, uint8_t *out, size_t cap) {
+  AWSLC_BEGIN(res);
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, NULL);
+  size_t n = cap;
+  int rc = 0;
+  res.rc = AWSLC_FAIL;
+  // set_peer checks the peer's type and parameters (the curve) against the key; an EC peer key was checked
+  // on the curve when it was parsed.
+  if (ctx == NULL || !EVP_PKEY_derive_init(ctx) || !EVP_PKEY_derive_set_peer(ctx, peer)) {
+    goto out;
+  }
+  AWSLC_SERVICE(res, rc, EVP_PKEY_derive(ctx, out, &n));
+  if (rc != 1 || n != cap) {
+    OPENSSL_cleanse(out, cap);
+    goto out;
+  }
+  res.outlen = n;
+  res.rc = AWSLC_OK;
+out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
+  EVP_PKEY_CTX_free(ctx);
   AWSLC_END(res);
 }

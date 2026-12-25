@@ -158,6 +158,10 @@ func ParseKeyAlgorithm(s string) (KeyAlgorithm, error) {
 	return KeyAlgorithm(v), err
 }
 
+// ParseKeyAlgorithmName is ParseKeyAlgorithm under the Parse*Name name the other enums use. Names AWS-LC has
+// no key type for, such as the hybrid KEM X25519MLKEM768, are errors.
+func ParseKeyAlgorithmName(s string) (KeyAlgorithm, error) { return ParseKeyAlgorithm(s) }
+
 // ParseCurve returns the Curve whose String is s.
 func ParseCurve(s string) (Curve, error) {
 	v, err := parseName(curveNames[:], "curve", s)

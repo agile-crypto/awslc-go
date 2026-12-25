@@ -56,8 +56,8 @@
 //
 // # Keys and encodings
 //
-// A Key is RSA (2048 to 16384 bits), EC (P-224, P-256, P-384, P-521), Ed25519 or ML-DSA-44/65/87; X25519
-// and ML-KEM keys come with key agreement and KEMs. Key encodings are byte-identical to ossl-go's and
+// A Key is RSA (2048 to 16384 bits), EC (P-224, P-256, P-384, P-521), Ed25519, X25519, ML-KEM-512/768/1024
+// or ML-DSA-44/65/87. Key encodings are byte-identical to ossl-go's and
 // OpenSSL 3.5's for the same key: PKCS#8 (EVP_marshal_private_key), SEC1 (EC_KEY_marshal_private_key with
 // the key's own encoding flags, so a key parsed without publicKey is re-emitted without it, as ossl-go
 // does), SPKI and raw. An ML-DSA key is written in OpenSSL 3.5's default PKCS#8 form, seed and expanded key
@@ -101,4 +101,30 @@
 // NewSigner and NewVerifier stream a message for RSA and EC keys; Ed25519 and ML-DSA sign in one pass and
 // refuse a stream, as in ossl-go. A Signer or Verifier holds its own reference to the key and keeps working
 // after the Key is closed.
+//
+// # Encryption, KEMs and key agreement
+//
+// Encrypt and Decrypt are RSA-OAEP. Nil options mean SHA2-256 with an empty label, and the MGF1 digest
+// follows the OAEP digest unless MGF1Hash is set, as in ossl-go. MaxOAEPPlaintext gives the exact limit.
+// Every decryption failure is ErrVerification with no detail. PKCS#1 v1.5 encryption is not offered.
+//
+// Encapsulate, Decapsulate and DecapsulateInto are ML-KEM-512, ML-KEM-768 and ML-KEM-1024 (FIPS 203).
+// DecapsulateInto writes the 32-byte secret into a SecureBuffer instead of the Go heap. A corrupted
+// ciphertext decapsulates without an error to a different secret (implicit rejection), so a protocol must
+// confirm the key one layer up. Derive is ECDH on P-224, P-256, P-384 and P-521 and X25519; the peer must be
+// of the same type and curve, which is checked before any call into AWS-LC. DeriveSharedKey turns a raw
+// secret into key material with HKDF-SHA2-256.
+//
+// Differences from ossl-go, all because AWS-LC lacks the operation:
+//
+//  1. Encapsulate, Decapsulate and DecapsulateInto on an RSA key return ErrUnavailable: AWS-LC has no RSA
+//     KEM (RSASVE), where ossl-go selects RSASVE automatically. RSASVE is not built from raw RSA here.
+//  2. Encapsulate, Decapsulate and DecapsulateInto on an X25519 key return ErrUnavailable: AWS-LC's X25519
+//     has no KEM, where ossl-go runs OpenSSL's DHKEM. Use Derive for X25519.
+//  3. DeriveOptions.CofactorMode returns ErrUnavailable for every key type: AWS-LC has no cofactor ECDH,
+//     where ossl-go sets it on EC keys.
+//  4. There is no composed hybrid KEM: X25519MLKEM768 is not a KeyAlgorithm, and ParseKeyAlgorithmName
+//     refuses the name (AWS-LC has it in TLS only, not at the EVP level).
+//
+// Each refusal happens in Go, before any call into AWS-LC, and writes nothing.
 package awslc

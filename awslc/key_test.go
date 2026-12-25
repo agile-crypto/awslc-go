@@ -65,8 +65,8 @@ func TestKeyMethodsAfterClose(t *testing.T) {
 
 // TestGenerateKeyRejectsBadOptions checks that every option GenerateKey cannot honour is refused in Go,
 // before any cgo call (R13): an RSA size outside 2048..16384, an option for another key type, EC without a
-// curve, an unknown curve or algorithm. X25519 and ML-KEM keys are not served by this step and return
-// ErrUnavailable.
+// curve, an unknown curve or algorithm. X25519 and ML-KEM keys are served since E1-4 step 1 and take no
+// option.
 func TestGenerateKeyRejectsBadOptions(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -87,8 +87,8 @@ func TestGenerateKeyRejectsBadOptions(t *testing.T) {
 		{"nil option", Ed25519, []KeyOption{nil}, false},
 		{"unknown algorithm", KeyAlgorithm(99), nil, false},
 		{"zero algorithm", KeyAlgorithm(0), nil, false},
-		{"X25519", X25519, nil, true},
-		{"ML-KEM-768", MLKEM768, nil, true},
+		{"X25519 with a curve", X25519, []KeyOption{WithGroup(P256)}, false},
+		{"ML-KEM-768 with RSA bits", MLKEM768, []KeyOption{WithRSABits(2048)}, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -131,6 +131,10 @@ func TestGenerateKeyReportsType(t *testing.T) {
 		{MLDSA44, nil, 1312 * 8, 2420},
 		{MLDSA65, nil, 1952 * 8, 3309},
 		{MLDSA87, nil, 2592 * 8, 4627},
+		{X25519, nil, 253, 32},    // EVP_PKEY_bits and EVP_PKEY_size, as ossl-go reports them
+		{MLKEM512, nil, 512, 768}, // the parameter set and its ciphertext length, as ossl-go reports them
+		{MLKEM768, nil, 768, 1088},
+		{MLKEM1024, nil, 1024, 1568},
 	}
 	var keys []*Key
 	for _, c := range cases {
