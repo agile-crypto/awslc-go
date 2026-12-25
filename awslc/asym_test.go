@@ -28,6 +28,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+	"unsafe"
 
 	"github.com/agile-crypto/awslc-go/internal/residue"
 )
@@ -1155,5 +1157,57 @@ func TestWycheproofECDH(t *testing.T) {
 	}
 	if total != 714+612+1047+916 {
 		t.Fatalf("ran %d ECDH cases", total)
+	}
+}
+
+// TestDeriveLockOrder checks that Derive takes its two keys' read locks in one fixed order (by address), so
+// that a.Derive(b) and b.Derive(a) cannot deadlock behind a Close of each (R9). It builds the race
+// deterministically: lo and hi are the two keys by address. The test holds lo's read lock, as a Derive
+// between them does first, and a Close of lo waits. hi.Derive(lo) then waits for lo without holding hi's lock,
+// so a Close of hi finishes at once. Locks taken in argument order would hold hi's lock while waiting for lo,
+// and the Close of hi would block until lo is released.
+func TestDeriveLockOrder(t *testing.T) {
+	a, b := genKey(t, X25519), genKey(t, X25519)
+	lo, hi := a, b
+	if uintptr(unsafe.Pointer(b)) < uintptr(unsafe.Pointer(a)) {
+		lo, hi = b, a
+	}
+	lo.mu.RLock()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			lo.mu.RUnlock()
+		}
+	}
+	defer release()
+	closedLo := make(chan error, 1)
+	go func() { closedLo <- lo.Close() }()
+	time.Sleep(50 * time.Millisecond) // the Close of lo is now waiting for the read lock the test holds
+	derived := make(chan error, 1)
+	go func() { _, err := hi.Derive(lo, nil); derived <- err }()
+	time.Sleep(50 * time.Millisecond) // hi.Derive(lo) is now waiting for lo
+	closedHi := make(chan error, 1)
+	go func() { closedHi <- hi.Close() }()
+	waitFor := []chan error{closedLo, derived}
+	select {
+	case err := <-closedHi:
+		if err != nil {
+			t.Errorf("Close of hi: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("Close of hi blocked while hi.Derive(lo) waited for lo: Derive held hi's lock first, so a crossed Derive and Close deadlock")
+		waitFor = append(waitFor, closedHi)
+	}
+	release()
+	for _, c := range waitFor {
+		select {
+		case err := <-c:
+			if err != nil && !errors.Is(err, ErrClosed) {
+				t.Errorf("after the release: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a call did not return after the read lock was released")
+		}
 	}
 }

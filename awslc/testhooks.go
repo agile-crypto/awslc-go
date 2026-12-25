@@ -883,12 +883,11 @@ func testKEMShims(k *Key) (r kemShimResult) {
 		r.decErr, r.decOut = resultError("testKEMShims(decapsulate)", &res), int(res.outlen)
 		return nil
 	})
-	// A failed shim wipes its buffers, so "wrote" is anything other than the 0xAA fill or the wipe's zeros.
+	// A failed shim leaves each buffer as it was (all 0xAA) or wipes all of it (all zeros); anything else is
+	// output it wrote.
 	for _, b := range [][]byte{ct, ss, ss2} {
-		for _, x := range b {
-			if x != 0xAA && x != 0 {
-				r.wrote = true
-			}
+		if !bytes.Equal(b, bytes.Repeat([]byte{0xAA}, len(b))) && !bytes.Equal(b, make([]byte, len(b))) {
+			r.wrote = true
 		}
 	}
 	return
