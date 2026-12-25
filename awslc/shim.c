@@ -2002,6 +2002,11 @@ awslc_res awslc_kem_decapsulate(EVP_PKEY *key, const uint8_t *ct, size_t ctlen, 
     OPENSSL_cleanse(ss, sscap);
     goto out;
   }
+  // sscap is the whole SecureBuffer for DecapsulateInto: the rest of it is zeroed (D-17 item 1), so what a
+  // reused buffer held before does not stay next to the new secret.
+  if (n < sscap) {
+    OPENSSL_cleanse(ss + n, sscap - n);
+  }
   res.outlen = n;
   res.rc = AWSLC_OK;
 out:

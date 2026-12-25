@@ -436,7 +436,8 @@ awslc_res awslc_kem_encapsulate(EVP_PKEY *key, uint8_t *ct, size_t ctcap, uint8_
                                 size_t *sslen);
 
 // awslc_kem_decapsulate writes the shared secret of the ctlen-byte ciphertext ct to ss (sscap bytes;
-// res.outlen). A corrupted ciphertext is not an error (FIPS 203 implicit rejection). On failure ss is wiped.
+// res.outlen) and zeroes ss past the secret. A corrupted ciphertext is not an error (FIPS 203 implicit
+// rejection). On failure ss is wiped.
 awslc_res awslc_kem_decapsulate(EVP_PKEY *key, const uint8_t *ct, size_t ctlen, uint8_t *ss, size_t sscap);
 
 // awslc_derive writes the ECDH or X25519 shared secret of key and peer to out (cap bytes; res.outlen).

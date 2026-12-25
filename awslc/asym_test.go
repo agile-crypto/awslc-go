@@ -444,6 +444,32 @@ func TestKEMRejectsSignatureOnlyKeys(t *testing.T) {
 	}
 }
 
+// TestSignRejectsNonSigningKeys checks R13 for the key types this step serves that cannot sign: Sign and
+// Verify on an X25519 key (private and public) and on ML-KEM-512/768/1024 keys return an error that is not
+// ErrVerification, and no signature, before any cgo call, as SignDigest, NewSigner and NewVerifier already do.
+func TestSignRejectsNonSigningKeys(t *testing.T) {
+	x := genKey(t, X25519)
+	xpub, err := x.Public()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer xpub.Close()
+	keys := map[string]*Key{"X25519": x, "X25519 public": xpub}
+	for _, alg := range []KeyAlgorithm{MLKEM512, MLKEM768, MLKEM1024} {
+		keys[alg.String()] = genKey(t, alg)
+	}
+	for name, k := range keys {
+		noCgo(t, name+" Sign and Verify", func() {
+			if sig, err := k.Sign([]byte("m"), nil); err == nil || errors.Is(err, ErrVerification) || sig != nil {
+				t.Errorf("%s: Sign = %d bytes, %v; want an error that is not ErrVerification", name, len(sig), err)
+			}
+			if err := k.Verify([]byte("m"), []byte("sig"), nil); err == nil || errors.Is(err, ErrVerification) {
+				t.Errorf("%s: Verify = %v; want an error that is not ErrVerification", name, err)
+			}
+		})
+	}
+}
+
 // kemUnavailable checks that Encapsulate on pub, and Decapsulate and DecapsulateInto on priv, each return
 // ErrUnavailable and no output, leave the SecureBuffer zero, and make no cgo call.
 func kemUnavailable(t *testing.T, pub, priv *Key, ctLen int) {
@@ -533,8 +559,9 @@ func TestX25519KEMUnavailable(t *testing.T) {
 const reasonOperationNotSupportedForKeyType = 125 // EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE
 
 // TestDecapsulateInto checks D-17's DecapsulateInto: for each ML-KEM key, into a 32-byte and a 64-byte
-// SecureBuffer it returns 32 and writes the bytes Decapsulate returns for the same ciphertext at the start,
-// the rest of the buffer staying zero; into a 31-byte buffer it returns an error, before any cgo call, and
+// SecureBuffer filled with 0xAA beforehand it returns 32 and writes the bytes Decapsulate returns for the
+// same ciphertext at the start, and the rest of the buffer is zero; into a 31-byte buffer it returns an
+// error, before any cgo call, and
 // the buffer stays zero. A closed SecureBuffer is ErrClosed.
 func TestDecapsulateInto(t *testing.T) {
 	for _, alg := range []KeyAlgorithm{MLKEM512, MLKEM768, MLKEM1024} {
@@ -552,6 +579,10 @@ func TestDecapsulateInto(t *testing.T) {
 				sb, err := NewSecureBuffer(size)
 				if err != nil {
 					t.Fatal(err)
+				}
+				// A reused buffer: what it held before must not stay next to the new secret (D-17 item 1).
+				for i := range sb.Bytes() {
+					sb.Bytes()[i] = 0xAA
 				}
 				n, err := k.DecapsulateInto(ct, sb)
 				b := sb.Bytes()
