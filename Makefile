@@ -105,7 +105,7 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestOAEPMGF1DefaultsToHash TestRSAKEMDefault TestX25519KEMUnavailable TestDecapsulateInto \
 	TestDeriveCofactorModeUnavailable TestKEMSetParamsRejectsWrongKeyType TestMLKEMImplicitRejection \
 	TestDeriveRejectsMismatchedPeer TestOAEPDecryptErrorIsBare TestOAEPLabelOverMaxInt32Rejected \
-	TestHybridKEMNotOffered TestKEMRoundTrip TestKEMRejectsSignatureOnlyKeys TestMLKEMFIPS203KAT \
+	TestHybridKEMNotOffered TestKEMRoundTrip TestKEMRejectsSignatureOnlyKeys TestSignRejectsNonSigningKeys TestMLKEMFIPS203KAT \
 	TestWycheproofRSAOAEP TestWycheproofX25519 TestWycheproofECDH TestDeriveLockOrder TestAsymCgoCalls
 
 done-when: ## Run the Done-when tests by name and fail unless each one passed

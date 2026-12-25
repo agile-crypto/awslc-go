@@ -138,6 +138,10 @@ func (k *Key) ecCoord() int { return (k.bits + 7) / 8 }
 // it differs from its zero value.
 func checkSignOptions(alg KeyAlgorithm, o *SignOptions) error {
 	rsa, ec, ed, mldsa := alg == RSA, alg == EC, alg == Ed25519, isMLDSA(alg)
+	if !(rsa || ec || ed || mldsa) {
+		// X25519 and ML-KEM keys agree or encapsulate; they never reach a sign shim (R13).
+		return fmt.Errorf("awslc: %v keys do not sign; use Derive or Encapsulate", alg)
+	}
 	if len(o.Context) > maxContextLength {
 		return fmt.Errorf("awslc: signature context is %d bytes, the maximum is %d", len(o.Context), maxContextLength)
 	}

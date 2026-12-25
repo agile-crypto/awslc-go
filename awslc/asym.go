@@ -271,8 +271,8 @@ func (k *Key) Decapsulate(ciphertext []byte) ([]byte, error) {
 }
 
 // DecapsulateInto is Decapsulate writing the secret at the start of sb instead of the Go heap. It returns
-// the secret's length (32); the rest of sb is left as it was. An sb shorter than the secret is an error, and
-// then nothing is written. A nil or closed sb is ErrClosed.
+// the secret's length (32), and the rest of sb is zeroed, also when sb held something before (D-17 item 1).
+// An sb shorter than the secret is an error, and then nothing is written. A nil or closed sb is ErrClosed.
 func (k *Key) DecapsulateInto(ciphertext []byte, sb *SecureBuffer) (int, error) {
 	var n int
 	err := k.use(func(p *C.EVP_PKEY) error {
@@ -283,7 +283,7 @@ func (k *Key) DecapsulateInto(ciphertext []byte, sb *SecureBuffer) (int, error) 
 			if size < mlkemSecretLen {
 				return fmt.Errorf("awslc: DecapsulateInto: a %d-byte SecureBuffer is shorter than the %d-byte secret", size, mlkemSecretLen)
 			}
-			res := C.awslc_kem_decapsulate(p, cbytes(ciphertext), C.size_t(len(ciphertext)), data, C.size_t(mlkemSecretLen))
+			res := C.awslc_kem_decapsulate(p, cbytes(ciphertext), C.size_t(len(ciphertext)), data, C.size_t(size))
 			if err := resultError("DecapsulateInto", &res); err != nil {
 				return err
 			}
