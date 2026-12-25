@@ -444,4 +444,26 @@ awslc_res awslc_kem_decapsulate(EVP_PKEY *key, const uint8_t *ct, size_t ctlen, 
 // out is wiped.
 awslc_res awslc_derive(EVP_PKEY *key, EVP_PKEY *peer, uint8_t *out, size_t cap);
 
+// ---- Secure export (export.go) ----
+//
+// Key bytes go into the caller's buffer (a SecureBuffer's memory) or out wrapped, never through a C buffer the
+// caller does not own: the private-key DER is built in a fixed buffer on the shim's stack, which is wiped
+// before the shim returns.
+
+// awslc_rand_into fills the n bytes at out with RAND_bytes. Class service (random).
+awslc_res awslc_rand_into(uint8_t *out, size_t n);
+
+// awslc_marshal_pkcs8_into writes the bytes awslc_marshal_pkcs8 makes for key into out (cap bytes) and sets
+// res.outlen. A DER longer than cap is an error and nothing is written. Class passthrough.
+awslc_res awslc_marshal_pkcs8_into(const EVP_PKEY *key, uint8_t *out, size_t cap);
+
+// awslc_marshal_pkcs8_wrapped wraps the PKCS#8 of key with RFC 5649 under the key schedules ks
+// (awslc_keywrap_init's) into out (cap bytes, at least the DER rounded up to 8 bytes plus 8) and sets
+// res.outlen. It reads no indicator, as awslc_keywrap_run does not.
+awslc_res awslc_marshal_pkcs8_wrapped(const EVP_PKEY *key, const uint8_t *ks, uint8_t *out, size_t cap);
+
+// AWSLC_MARSHAL_CAP is the largest PKCS#8 the marshallers make: more than RSA-16384 (about 9.4 KiB) and
+// ML-DSA-87 (4962 bytes).
+#define AWSLC_MARSHAL_CAP 12288
+
 #endif  // AWSLC_GO_SHIM_H
