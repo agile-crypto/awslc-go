@@ -75,6 +75,19 @@ func New(tb testing.TB, masked []byte) *Probe {
 	return &Probe{masked: masked, needle: n[:len(masked)], buf: b}
 }
 
+// readHook, when set by a test, is called with each range Count reads from /proc/self/mem, before it reads.
+var readHook func(off, n uint64)
+
+// ownRanges returns the probe's own mappings, the plain needle's and the scan buffer's, as [start, end)
+// address ranges, each a whole number of pages.
+func (p *Probe) ownRanges() [][2]uint64 {
+	r := func(m []byte) [2]uint64 {
+		s := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(m))))
+		return [2]uint64{s, s + uint64(cap(m))}
+	}
+	return [][2]uint64{r(p.needle), r(p.buf)}
+}
+
 // Plain writes the plain pattern into dst, which the caller owns and must wipe, without making any other
 // copy. dst must be at least as long as the pattern.
 func (p *Probe) Plain(dst []byte) {
@@ -87,25 +100,18 @@ func (p *Probe) Plain(dst []byte) {
 func (p *Probe) Len() int { return len(p.masked) }
 
 // Count scans every private, writable, anonymous mapping of the process for the pattern (minus its first 32
-// bytes) and returns where it was found, ignoring the probe's own mappings.
+// bytes) and returns where it was found. The probe's own mappings are never read.
 func (p *Probe) Count(tb testing.TB) []Hit {
 	tb.Helper()
 	full := p.needle
 	for i := range p.masked {
 		full[i] = p.masked[i] ^ 0xA5
 	}
-	needle := full[headSkip:]
 	defer func() {
 		clear(full)
 		clear(p.buf)
 	}()
-	own := func(a uintptr) bool {
-		in := func(m []byte) bool {
-			s := uintptr(unsafe.Pointer(unsafe.SliceData(m)))
-			return a >= s && a < s+uintptr(cap(m))
-		}
-		return in(full) || in(p.buf)
-	}
+	own := p.ownRanges()
 
 	maps, err := os.ReadFile("/proc/self/maps")
 	if err != nil {
@@ -138,30 +144,64 @@ func (p *Probe) Count(tb testing.TB) []Hit {
 		if err1 != nil || err2 != nil {
 			tb.Fatalf("residue: bad maps line %q", sc.Text())
 		}
-		overlap := uint64(len(needle) - 1)
-		for off := lo; off < hi; {
-			want := min(uint64(len(p.buf)), hi-off)
-			n, _ := mem.ReadAt(p.buf[:want], int64(off))
-			if n <= 0 {
-				break
-			}
-			chunk := p.buf[:n]
-			for i := 0; ; {
-				j := indexNoVector(chunk[i:], needle)
-				if j < 0 {
-					break
-				}
-				a := uintptr(off) + uintptr(i+j)
-				if !own(a) {
-					hits = append(hits, Hit{a, name})
-				}
-				i += j + 1
-			}
-			if uint64(n) < want || off+uint64(n) >= hi {
-				break
-			}
-			off += uint64(n) - overlap
+		for _, s := range cutOut(lo, hi, own) {
+			hits = p.scanRange(mem, s[0], s[1], name, hits)
 		}
+	}
+	return hits
+}
+
+// cutOut returns [lo, hi) minus the ranges in own, as the ranges that are left, in order. The kernel may
+// merge the probe's anonymous mappings with their neighbours into one region of /proc/self/maps, so the
+// probe's mappings are cut out of every region before it is read: reading them would copy the plain pattern
+// into the scan buffer and from there into the search's vector registers (TestScannerNeverReadsItsOwnMappings).
+func cutOut(lo, hi uint64, own [][2]uint64) [][2]uint64 {
+	segs := [][2]uint64{{lo, hi}}
+	for _, o := range own {
+		var next [][2]uint64
+		for _, s := range segs {
+			if o[1] <= s[0] || s[1] <= o[0] {
+				next = append(next, s)
+				continue
+			}
+			if s[0] < o[0] {
+				next = append(next, [2]uint64{s[0], o[0]})
+			}
+			if o[1] < s[1] {
+				next = append(next, [2]uint64{o[1], s[1]})
+			}
+		}
+		segs = next
+	}
+	return segs
+}
+
+// scanRange reads [lo, hi) of mem through the scan buffer and appends a Hit for every copy of the needle.
+func (p *Probe) scanRange(mem *os.File, lo, hi uint64, name string, hits []Hit) []Hit {
+	needle := p.needle[headSkip:]
+	overlap := uint64(len(needle) - 1)
+	for off := lo; off < hi; {
+		want := min(uint64(len(p.buf)), hi-off)
+		if readHook != nil {
+			readHook(off, want)
+		}
+		n, _ := mem.ReadAt(p.buf[:want], int64(off))
+		if n <= 0 {
+			break
+		}
+		chunk := p.buf[:n]
+		for i := 0; ; {
+			j := indexNoVector(chunk[i:], needle)
+			if j < 0 {
+				break
+			}
+			hits = append(hits, Hit{uintptr(off) + uintptr(i+j), name})
+			i += j + 1
+		}
+		if uint64(n) < want || off+uint64(n) >= hi {
+			break
+		}
+		off += uint64(n) - overlap
 	}
 	return hits
 }
