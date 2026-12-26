@@ -110,7 +110,7 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestShimClearsVectorRegisters TestDigestSizeMatchesC \
 	TestResidueKeyWrapPayload TestKeyWrapPaddedMatchesAWSLC TestCCMModeLimit \
 	TestParseEncodingForms TestParseRejectsMismatchedPublicKey TestParseRejectsOtherStructure \
-	TestEncodingInteropWithOsslGo TestMLDSAPKCS8Forms TestParseMarshalRoundTrip \
+	TestEncodingInteropWithOsslGo TestMLDSAPKCS8Forms TestParseMarshalRoundTrip TestParseRawPrivateKeyMLDSASeed \
 	TestResidueParsePKCS8 TestResidueMarshalPKCS8 TestResidueParseSEC1 TestResidueMarshalSEC1 \
 	TestResidueOpenSSLFreeWipes \
 	TestRSADefaultIsPSS TestDefaultDigestBySecurityLevel \

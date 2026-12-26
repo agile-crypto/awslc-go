@@ -167,6 +167,20 @@ func TestSignContextLengthLimit(t *testing.T) {
 		if _, err := k.Sign([]byte("m"), &SignOptions{Context: []byte{}}); err != nil {
 			t.Fatalf("FIPS flavour: a set, empty context: %v", err)
 		}
+		// The FIPS flavour keeps the 255-byte context for Ed25519ph (D-18 item 1), so "255 bytes signs" is
+		// still checked there, on the key type whose context the module takes.
+		ed := genKey(t, Ed25519)
+		opts := &SignOptions{Prehash: true, Context: bytes.Repeat([]byte{1}, 255)}
+		sig, err := ed.Sign([]byte("m"), opts)
+		if err != nil {
+			t.Fatalf("FIPS flavour: Ed25519ph with a 255-byte context: %v", err)
+		}
+		if err := ed.Verify([]byte("m"), sig, opts); err != nil {
+			t.Fatalf("FIPS flavour: Ed25519ph Verify with a 255-byte context: %v", err)
+		}
+		if err := ed.Verify([]byte("m"), sig, &SignOptions{Prehash: true, Context: bytes.Repeat([]byte{2}, 255)}); !errors.Is(err, ErrVerification) {
+			t.Fatalf("FIPS flavour: Ed25519ph Verify under another context: %v, want ErrVerification (the context is signed)", err)
+		}
 	} else if _, err := k.Sign([]byte("m"), &SignOptions{Context: bytes.Repeat([]byte{1}, 255)}); err != nil {
 		t.Fatalf("255-byte context rejected: %v", err)
 	}
