@@ -92,4 +92,11 @@ func TestRandomNonceAEADRefusesCallerNonce(t *testing.T) {
 	if bytes.Equal(two[len(two)-12:], three[len(three)-12:]) {
 		t.Error("two SealRandom calls used the same nonce")
 	}
+	var nilAEAD *AEAD
+	if out, err := nilAEAD.SealRandom(nil, []byte("x"), nil); out != nil || !errors.Is(err, ErrClosed) {
+		t.Errorf("nil AEAD SealRandom = %v, %v; want ErrClosed", out, err)
+	}
+	if out, err := nilAEAD.SealErr(nil, make([]byte, 12), []byte("x"), nil); out != nil || !errors.Is(err, ErrClosed) {
+		t.Errorf("nil AEAD SealErr = %v, %v; want ErrClosed", out, err)
+	}
 }

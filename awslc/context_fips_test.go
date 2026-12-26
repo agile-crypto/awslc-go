@@ -371,6 +371,27 @@ func TestStrictSignDigestNotApproved(t *testing.T) {
 			if err := k.Verify(msg, ms, c.sign); err != nil {
 				t.Errorf("strict Verify over the message = %v", err)
 			}
+			// The streaming Signer and Verifier hash the message in the module too (EVP_DigestSignFinal):
+			// approved under the strict policy, as Sign is.
+			s, err := NewSigner(k, c.sign)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Write(msg)
+			ss, err := s.Sign()
+			s.Close()
+			if err != nil {
+				t.Fatalf("strict streaming Signer.Sign = %v; want it approved", err)
+			}
+			v, err := NewVerifier(k, c.sign)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.Write(msg)
+			if err := v.Verify(ss); err != nil {
+				t.Errorf("strict streaming Verifier.Verify = %v", err)
+			}
+			v.Close()
 			t.Logf("F-57 %s: SignDigest %v, VerifyDigest %v, Sign over the message approved", c.name, ErrNotApproved, ErrNotApproved)
 		})
 	}
