@@ -4,6 +4,7 @@ package awslc
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -195,5 +196,109 @@ func TestSupportsRejectsMalformedCapabilities(t *testing.T) {
 		if err := c.VerifyCapability(AEADCapability{Cipher: AES256GCM}); !errors.Is(err, ErrClosed) {
 			t.Errorf("VerifyCapability on a closed or nil Context = %v, want ErrClosed", err)
 		}
+	}
+}
+
+// TestCapabilityTrialCgoCalls is the trials' cgo budget (R1, R7): each trial runs every step of its
+// operation, one cgo call each (key generation, sign and verify; NewAEAD, seal and open; and the frees), so
+// a trial that stopped early, before its verify or its round trip, is caught. The counts are those of the
+// binding's own calls, the same in both flavours.
+func TestCapabilityTrialCgoCalls(t *testing.T) {
+	for _, c := range []struct {
+		cap   Capability
+		calls int64
+	}{
+		{SignatureCapability{Key: Ed25519}, 4},                         // generate, sign, verify, free
+		{SignatureCapability{Key: Ed25519, Prehash: true}, 5},          // generate, digest, sign digest, verify digest, free
+		{SignatureCapability{Key: EC, Curve: P256, Digest: SHA256}, 4}, // generate, sign, verify, free
+		{SignatureCapability{Key: MLDSA44}, 4},                         // generate, sign, verify, free
+		{AEADCapability{Cipher: AES128GCM}, 6},                         // secure alloc, init, seal, open, cleanup, unmap
+		{AEADCapability{Cipher: AES128GCM, RandomNonce: true}, 6},      // the same, with the random-nonce init
+		{AEADCapability{Cipher: AES128CCM}, 4},                         // new, seal, open, free
+		{CipherCapability{Cipher: AES128CBC}, 6},                       // new, encrypt, decrypt, and three frees
+		{CipherCapability{Cipher: AES128CTR}, 5},                       // new, encrypt, decrypt, two frees
+		{KEMCapability{Key: MLKEM512}, 4},                              // generate, encapsulate, decapsulate, free
+		{AgreementCapability{Key: X25519}, 6},                          // two generates, two derives, two frees
+		{AgreementCapability{Key: EC, Curve: P256}, 6},                 // the same
+	} {
+		before := runtime.NumCgoCall()
+		err := c.cap.trial(Default)
+		if fipsBuild && fipsRefused(c.cap) {
+			continue
+		}
+		if n := runtime.NumCgoCall() - before; err != nil || n != c.calls {
+			t.Errorf("%s: trial = %v with %d cgo calls, want nil with %d", c.cap.describe(), err, n, c.calls)
+		}
+	}
+}
+
+// TestCapabilityDescribe checks the names capabilities give themselves in errors and logs.
+func TestCapabilityDescribe(t *testing.T) {
+	for _, c := range []struct {
+		cap  Capability
+		want string
+	}{
+		{SignatureCapability{Key: EC, Curve: P256, Digest: SHA256, Format: SignatureP1363}, "EC/P-256/SHA2-256/IEEE P1363"},
+		{SignatureCapability{Key: RSA, Digest: SHA256, Padding: RSAPKCS1v15}, "RSA/SHA2-256/PKCS#1v1.5"},
+		{SignatureCapability{Key: Ed25519, Prehash: true, Context: true}, "ED25519/prehash/context"},
+		{SignatureCapability{Key: MLDSA65, Deterministic: true}, "ML-DSA-65/deterministic"},
+		{AEADCapability{Cipher: AES128CCM, IVBytes: 7, TagBytes: 4}, "AES-128-CCM (iv=7 tag=4)"},
+		{AEADCapability{Cipher: AES128GCM, TagBytes: 12}, "AES-128-GCM (iv=0 tag=12)"},
+		{AEADCapability{Cipher: AES256GCM, RandomNonce: true}, "AES-256-GCM (random nonce)"},
+		{AEADCapability{Cipher: AES256GCM}, "AES-256-GCM"},
+		{CipherCapability{Cipher: AES128CBC, Padding: PaddingNone}, "AES-128-CBC (padding none)"},
+		{CipherCapability{Cipher: AES128CTR}, "AES-128-CTR"},
+		{KEMCapability{Key: MLKEM768}, "ML-KEM-768 KEM"},
+		{AgreementCapability{Key: EC, Curve: P384, CofactorMode: true}, "EC/P-384/cofactor agreement"},
+		{AgreementCapability{Key: X25519}, "X25519 agreement"},
+	} {
+		if got := c.cap.describe(); got != c.want {
+			t.Errorf("describe() = %q, want %q", got, c.want)
+		}
+	}
+}
+
+// TestCapabilityStructuralRules checks the structural rules that the reality test cannot tell apart from
+// a failing trial: each is a configuration that is refused before any operation, or accepted with a default
+// filled in.
+func TestCapabilityStructuralRules(t *testing.T) {
+	accept := []Capability{
+		SignatureCapability{Key: RSA, Digest: SHA256},                // RSABits zero: the 2048-bit default
+		SignatureCapability{Key: RSA, Digest: SHA256, RSABits: 3072}, // an explicit size
+		AEADCapability{Cipher: AES128GCM, RandomNonce: true, IVBytes: 12, TagBytes: 16},
+	}
+	for _, c := range accept {
+		if err := Default.Supports(c); err != nil {
+			t.Errorf("Supports(%s) = %v, want nil", c.describe(), err)
+		}
+	}
+	refuse := []Capability{
+		SignatureCapability{Key: RSA, Digest: SHA256, RSABits: 1024},
+		SignatureCapability{Key: Ed25519, RSABits: 2048},
+		AEADCapability{Cipher: AES128GCM, RandomNonce: true, IVBytes: 8},
+		AEADCapability{Cipher: AES128GCM, RandomNonce: true, TagBytes: 12},
+		AEADCapability{Cipher: AES128CCM, RandomNonce: true},
+		CipherCapability{Cipher: AES128CTR, Padding: PaddingNone},
+		CipherCapability{Cipher: AES128CBC, Padding: PaddingScheme(9)},
+		CipherCapability{Cipher: AES128CBC, KeyBytes: 3},
+		AgreementCapability{Key: X25519, Curve: P256},
+		AgreementCapability{Key: EC, Curve: Curve(99)},
+	}
+	for _, c := range refuse {
+		if err := Default.Supports(c); err == nil {
+			t.Errorf("Supports(%s) = nil, want an error", c.describe())
+		}
+		before := runtime.NumCgoCall()
+		if err := Default.VerifyCapability(c); err == nil {
+			t.Errorf("VerifyCapability(%s) = nil, want an error", c.describe())
+		}
+		if n := runtime.NumCgoCall() - before; n != 0 {
+			t.Errorf("VerifyCapability(%s) made %d cgo calls; the structural check comes first", c.describe(), n)
+		}
+	}
+	// A KEM trial checks its key type before generating one.
+	before := runtime.NumCgoCall()
+	if err := (KEMCapability{Key: RSA}).trial(Default); err == nil || runtime.NumCgoCall() != before {
+		t.Errorf("RSA KEM trial = %v with %d cgo calls, want an error and none", err, runtime.NumCgoCall()-before)
 	}
 }
