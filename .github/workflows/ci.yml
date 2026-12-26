@@ -56,7 +56,7 @@ jobs:
         id: cache-awslc
         uses: actions/cache@v4
         with:
-          path: ~/.cache/awslc-go
+          path: ~/.cache/awslc-go/v*-default
           key: awslc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
 
       - name: Build AWS-LC
@@ -69,3 +69,42 @@ jobs:
           # The co-link test binary must load this OpenSSL at run time, not the system libcrypto.so.3.
           CGO_LDFLAGS: -Wl,-rpath,${{ env.OPENSSL_PREFIX }}/lib
         run: scripts/ci.sh
+
+  # The FIPS flavour: the AWS-LC FIPS 4.0.0 module (certificate #5596), built by the job itself exactly as its
+  # Security Policy section 11.1 says (scripts/build-awslc.sh checks the zip's sha256 and ./tool/bssl isfips),
+  # and cached by AWSLC_VERSION. scripts/ci.sh --require-fips fails when the archive is missing and when any
+  # test or subtest skips. No OpenSSL here: no FIPS test binary may link it.
+  fips:
+    name: fips (FIPS flavour, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux/amd64
+            runner: ubuntu-latest
+          - arch: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install the build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make perl pkg-config
+
+      - name: Cache the AWS-LC FIPS module
+        id: cache-awslc-fips
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go/fips-*
+          key: awslc-fips-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Build the AWS-LC FIPS module (Security Policy 11.1)
+        if: steps.cache-awslc-fips.outputs.cache-hit != 'true'
+        run: AWSLC_FLAVOUR=fips scripts/build-awslc.sh
+
+      - name: Run the FIPS gate
+        run: scripts/ci.sh --require-fips
