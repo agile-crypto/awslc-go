@@ -58,6 +58,12 @@ func TestScannerNeverReadsItsOwnMappings(t *testing.T) {
 	if len(own) != 2 {
 		t.Fatalf("ownRanges = %v, want the needle's and the scan buffer's mappings", own)
 	}
+	pg := uint64(os.Getpagesize())
+	for _, o := range own {
+		if o[0]%pg != 0 || o[1]%pg != 0 || o[1] <= o[0] {
+			t.Fatalf("own range [%#x, %#x) is not whole pages: the rest of its page would be read", o[0], o[1])
+		}
+	}
 	var bad []string
 	reads := 0
 	readHook = func(off, n uint64) {
