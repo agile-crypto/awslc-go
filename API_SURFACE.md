@@ -70,3 +70,44 @@ So the provider is no route to AWS-LC from ossl-go; the binding links AWS-LC dir
   symbol at all, so `scripts/build-awslc.sh` renames them in the installed archive with
   `objcopy --redefine-syms` and fails if any is left; `TestSymbolsArePrefixed` fails on every unprefixed
   name, local ones included.
+
+## The FIPS flavour: AWS-LC FIPS 4.0.0
+
+The FIPS flavour (`-tags awslc_fips`) builds against the module of commit
+`1276fc7d9cd0f509000294e9657914c3a23e65d2` (branch `fips-2025-09-12-lts`, the zip with sha256
+`33b5443d2213bfca45071b300daeb45decf13e3b46f726890b48d6267968f049`, both in `AWSLC_VERSION`). Line numbers
+are those of that zip. The module's public headers lack four calls the default flavour uses, so `shim.c`
+uses these instead, inside `#if defined(BORINGSSL_FIPS)`:
+
+- ML-DSA parameter set (no `EVP_PKEY_pqdsa_get_type`): `include/openssl/evp.h:134` `EVP_PKEY_bits`, which
+  for ML-DSA is `crypto/evp_extra/p_pqdsa_asn1.c:241-247` `pqdsa_bits`: `8 * public_key_len`.
+- ML-KEM parameter set (no `EVP_PKEY_kem_get_type`): the size query of `include/openssl/evp.h:335`
+  `EVP_PKEY_get_raw_public_key`, which `crypto/evp_extra/p_kem_asn1.c:54-71` (`kem_get_pub_raw`) answers
+  with `public_key_len` before it reads any key material.
+- Whether an ML-KEM key has its private half (no `EVP_PKEY_get_private_seed`): `EVP_PKEY_get_raw_private_key`
+  into a stack buffer of the largest decapsulation key, which `p_kem_asn1.c:19-46` (`kem_get_priv_raw`)
+  fails with `EVP_R_NO_KEY_SET` when there is no secret key. The shim wipes the buffer.
+- The Ed25519ph signature context (no `EVP_PKEY_CTX_set1_signature_context_string`):
+  `include/openssl/evp.h:880-891` `EVP_PKEY_CTX_set_signature_context` ("EVP_PKEY_ED25519PH is the only key
+  type that currently supports setting a a signature context"). The module's ML-DSA sign and verify pass no
+  context (`crypto/fipsmodule/evp/p_pqdsa.c:111`, `:182`), so the binding refuses a non-empty ML-DSA
+  context in Go in this flavour.
+
+Calls used in both flavours because the module behaves differently from v5.18.0:
+
+- ML-KEM PKCS#8 parse: the module's `p_kem_asn1.c:166-201` (`kem_priv_decode`) sets the secret key only.
+  `awslc_parse_pkcs8` then takes the encapsulation key from `dk[384k : 768k+32]` (FIPS 203) and builds the key
+  with `include/openssl/evp.h:1032` `EVP_PKEY_kem_new_raw_key`, which must pass
+  `include/openssl/evp.h:1040` `EVP_PKEY_kem_check_key` (`crypto/fipsmodule/evp/p_kem.c:490`, an
+  encapsulation and decapsulation that must agree).
+- HMAC `Reset`: `include/openssl/hmac.h:148` `HMAC_CTX_copy_ex`, a plain copy of the struct
+  (`crypto/fipsmodule/hmac/hmac.c:507-510`), from a template keyed once. The module's `HMAC_Init_ex` with a
+  NULL key returns without re-keying in `HMAC_STATE_INIT_NO_DATA` and re-keys from an empty key after data
+  (`hmac.c:376-390`), so Reset never calls it.
+- CCM names: `crypto/fipsmodule/cipher/e_aesccm.c:728`, `:744`, `:760` set `out->nid = NID_aes_128_ccm` for
+  `EVP_aes_128_ccm`, `EVP_aes_192_ccm` and `EVP_aes_256_ccm`; the binding's own table gives the NID.
+
+The module is not symbol-prefixed: `awslc-go.pc` carries `-DBORINGSSL_FIPS`, not `-DBORINGSSL_PREFIX`, and
+no FIPS binary links ossl-go or OpenSSL (`TestFIPSBinaryHasNoOpenSSL`). Its Security Policy (section 11.1)
+checks the static link with `nm`: `awslc_version_string` is `T`, and it returns `AWS-LC FIPS 4.0.0`
+(`TestFIPSModuleStaticallyLinked`).

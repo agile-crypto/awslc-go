@@ -93,6 +93,9 @@ func (c *Context) NewAEAD(name CipherName, key []byte, opts ...AEADOption) (*AEA
 }
 
 func newAEAD(name CipherName, key []byte, p Policy, opts []AEADOption) (*AEAD, error) {
+	if err := aeadUnavailable(name); err != nil {
+		return nil, err
+	}
 	keyLen, ccm, ok := aeadKeyLen(name)
 	if !ok {
 		return nil, fmt.Errorf("awslc: %v is not an AEAD (want AES-GCM, AES-CCM or ChaCha20-Poly1305)", name)
@@ -132,6 +135,16 @@ func newAEAD(name CipherName, key []byte, p Policy, opts []AEADOption) (*AEAD, e
 	}
 	a.cleanup = runtime.AddCleanup(a, aeadState.free, aeadState{a.buf, a.ctx, a.tmpl})
 	return a, nil
+}
+
+// aeadUnavailable refuses, in Go before any cgo call, an AEAD this flavour does not offer: ChaCha20-Poly1305
+// in the FIPS flavour (D-18 item 7), which the module does not approve. Every constructor that takes an AEAD
+// name calls it first.
+func aeadUnavailable(name CipherName) error {
+	if fipsBuild && name == ChaCha20Poly1305 {
+		return fmt.Errorf("awslc: %v: %w in the FIPS flavour (not an approved algorithm of the module)", name, ErrUnavailable)
+	}
+	return nil
 }
 
 // aeadKeyLen is the key length of an AEAD name and whether it is CCM.
