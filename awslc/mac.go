@@ -172,7 +172,7 @@ func (m *MAC) Sum(b []byte) []byte {
 	}
 	var out [C.EVP_MAX_MD_SIZE]byte
 	res := C.awslc_mac_sum(C.int(m.kind), m.ctx, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if err := resultError("MAC.Sum", &res); err != nil {
+	if err := serviceResult("MAC.Sum", "awslc_mac_sum", m.policy, &res, out[:]); err != nil {
 		m.latch(err)
 		return b
 	}

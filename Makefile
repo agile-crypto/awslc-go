@@ -128,10 +128,13 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestWycheproofRSAOAEP TestWycheproofX25519 TestWycheproofECDH TestDeriveLockOrder TestAsymCgoCalls \
 	TestSecureExportRoundTrip TestWrappedExportIsRFC5649 TestUnwrapKeyIntoRejectsTampered \
 	TestSecureExportRejectsShortBuffer TestResidueSecureExport TestSecureExportCgoCalls \
-	TestFIPSModeMatchesTag TestSelfTest TestCheckVersion TestNamesResolve
+	TestFIPSModeMatchesTag TestSelfTest TestCheckVersion TestNamesResolve \
+	TestEveryShimHasAClass TestStrictRefusedInNonFIPSBuild TestRandomNonceAEADKeySizes
 
 # E1-5's FIPS-only tests (files with //go:build awslc_fips); the default flavour does not compile them.
-FIPS_DONE_WHEN_TESTS := TestFIPSModuleStaticallyLinked TestFIPSBinaryHasNoOpenSSL
+FIPS_DONE_WHEN_TESTS := TestFIPSModuleStaticallyLinked TestFIPSBinaryHasNoOpenSSL \
+	TestStrictContextRefusesAndWipes TestSealRandomApproved TestStrictKeyEncodingPassesThrough \
+	TestStrictBracketExcludesKeyParse TestStrictSignDigestNotApproved TestStrictSignDigestEd25519phApproved
 
 # The tests the FIPS flavour does not compile: every test in a //go:build !awslc_fips file, as scripts/ci.sh
 # lists them (not applicable, never skipped). The FIPS done-when list is DONE_WHEN_TESTS without them, plus

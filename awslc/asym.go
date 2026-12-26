@@ -150,7 +150,7 @@ func (k *Key) Encrypt(plaintext []byte, opts *OAEPOptions) ([]byte, error) {
 		}
 		out := make([]byte, k.size)
 		res := k.oaep(p, false, hash, mgf1, label, plaintext, out)
-		if err := resultError("Encrypt", &res); err != nil {
+		if err := serviceResult("Encrypt", "awslc_oaep", k.policy, &res, out); err != nil {
 			return err
 		}
 		ct = out[:res.outlen]
@@ -180,7 +180,7 @@ func (k *Key) Decrypt(ciphertext []byte, opts *OAEPOptions) ([]byte, error) {
 		}
 		out := make([]byte, k.size)
 		res := k.oaep(p, true, hash, mgf1, label, ciphertext, out)
-		if err := resultError("Decrypt", &res); err != nil {
+		if err := serviceResult("Decrypt", "awslc_oaep", k.policy, &res, out); err != nil {
 			return err
 		}
 		pt = out[:res.outlen]
@@ -239,7 +239,7 @@ func (k *Key) Encapsulate() (ciphertext, secret []byte, err error) {
 		ss := make([]byte, mlkemSecretLen)
 		var sslen C.size_t
 		res := C.awslc_kem_encapsulate(p, cbytes(ct), C.size_t(len(ct)), cbytes(ss), C.size_t(len(ss)), &sslen)
-		if err := resultError("Encapsulate", &res); err != nil {
+		if err := serviceResult("Encapsulate", "awslc_kem_encapsulate", k.policy, &res, ct, ss); err != nil {
 			return err
 		}
 		ciphertext, secret = ct[:res.outlen], ss[:sslen]
@@ -261,7 +261,7 @@ func (k *Key) Decapsulate(ciphertext []byte) ([]byte, error) {
 		}
 		ss := make([]byte, mlkemSecretLen)
 		res := C.awslc_kem_decapsulate(p, cbytes(ciphertext), C.size_t(len(ciphertext)), cbytes(ss), C.size_t(len(ss)))
-		if err := resultError("Decapsulate", &res); err != nil {
+		if err := serviceResult("Decapsulate", "awslc_kem_decapsulate", k.policy, &res, ss); err != nil {
 			return err
 		}
 		secret = ss[:res.outlen]
@@ -284,7 +284,7 @@ func (k *Key) DecapsulateInto(ciphertext []byte, sb *SecureBuffer) (int, error) 
 				return fmt.Errorf("awslc: DecapsulateInto: a %d-byte SecureBuffer is shorter than the %d-byte secret", size, mlkemSecretLen)
 			}
 			res := C.awslc_kem_decapsulate(p, cbytes(ciphertext), C.size_t(len(ciphertext)), data, C.size_t(size))
-			if err := resultError("DecapsulateInto", &res); err != nil {
+			if err := serviceResult("DecapsulateInto", "awslc_kem_decapsulate", k.policy, &res, unsafe.Slice((*byte)(unsafe.Pointer(data)), size)); err != nil {
 				return err
 			}
 			n = int(res.outlen)
@@ -360,7 +360,7 @@ func (k *Key) Derive(peer *Key, opts *DeriveOptions) ([]byte, error) {
 		}
 		buf := make([]byte, k.sharedLen())
 		res := C.awslc_derive(p, q, cbytes(buf), C.size_t(len(buf)))
-		if err := resultError("Derive", &res); err != nil {
+		if err := serviceResult("Derive", "awslc_derive", k.policy, &res, buf); err != nil {
 			return err
 		}
 		out = buf[:res.outlen]

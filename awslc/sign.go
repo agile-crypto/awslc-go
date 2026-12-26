@@ -284,7 +284,7 @@ func (k *Key) Sign(msg []byte, opts *SignOptions) ([]byte, error) {
 		}
 		buf := make([]byte, k.size)
 		res := C.awslc_sign(p, &c, ptrOrNil(msg), C.size_t(len(msg)), cbytes(buf), C.size_t(len(buf)))
-		if err := resultError("Sign", &res); err != nil {
+		if err := serviceResult("Sign", "awslc_sign", k.policy, &res, buf); err != nil {
 			return err
 		}
 		sig = buf[:res.outlen]
@@ -307,7 +307,7 @@ func (k *Key) Verify(msg, sig []byte, opts *SignOptions) error {
 			return ErrVerification
 		}
 		res := C.awslc_verify(p, &c, ptrOrNil(msg), C.size_t(len(msg)), cbytes(sig), C.size_t(len(sig)))
-		return resultError("Verify", &res)
+		return serviceResult("Verify", "awslc_verify", k.policy, &res)
 	})
 }
 
@@ -351,7 +351,14 @@ func (k *Key) checkDigestOptions(opts *SignOptions, n int) error {
 // SignDigest signs digest, the output of the hash SignOptions.Digest names (the key's default when unset),
 // without hashing it again, with EVP_PKEY_sign: RSA and EC keys, and Ed25519 keys with Prehash (Ed25519ph
 // over a 64-byte SHA-512 of the message). ML-DSA keys and pure Ed25519 keys return ErrUnavailable: use Sign.
+// Under RequireApproved only Ed25519ph is approved: an RSA or EC digest signature returns ErrNotApproved (D-13).
 func (k *Key) SignDigest(digest []byte, opts *SignOptions) ([]byte, error) {
+	return k.signDigestInto(digest, opts, nil)
+}
+
+// signDigestInto is SignDigest into buf (a new buffer of the key's size when buf is nil): on success the
+// signature is buf's prefix; on an error that came from the shim, buf holds zeros (R11).
+func (k *Key) signDigestInto(digest []byte, opts *SignOptions, buf []byte) ([]byte, error) {
 	var sig []byte
 	err := k.use(func(p *C.EVP_PKEY) error {
 		if err := k.checkDigestOptions(opts, len(digest)); err != nil {
@@ -366,9 +373,14 @@ func (k *Key) SignDigest(digest []byte, opts *SignOptions) ([]byte, error) {
 		if err != nil {
 			return err
 		}
-		buf := make([]byte, k.size)
+		if buf == nil {
+			buf = make([]byte, k.size)
+		}
+		if len(buf) < k.size {
+			return fmt.Errorf("awslc: SignDigest: a %d-byte buffer is shorter than the %d-byte signature", len(buf), k.size)
+		}
 		res := C.awslc_sign_digest(p, &c, cbytes(digest), C.size_t(len(digest)), cbytes(buf), C.size_t(len(buf)))
-		if err := resultError("SignDigest", &res); err != nil {
+		if err := serviceResult("SignDigest", "awslc_sign_digest", k.policy, &res, buf); err != nil {
 			return err
 		}
 		sig = buf[:res.outlen]
@@ -393,6 +405,6 @@ func (k *Key) VerifyDigest(digest, sig []byte, opts *SignOptions) error {
 			return ErrVerification
 		}
 		res := C.awslc_verify_digest(p, &c, cbytes(digest), C.size_t(len(digest)), cbytes(sig), C.size_t(len(sig)))
-		return resultError("VerifyDigest", &res)
+		return serviceResult("VerifyDigest", "awslc_verify_digest", k.policy, &res)
 	})
 }

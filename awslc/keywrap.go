@@ -141,7 +141,7 @@ func (w *KeyWrap) run(in []byte, size int, wrap bool) ([]byte, error) {
 	res := C.awslc_keywrap_run((*C.uint8_t)(unsafe.Pointer(&w.ks.Bytes()[0])), p, wr, bytesPtr(in), C.size_t(len(in)),
 		bytesPtr(out), C.size_t(len(out)))
 	runtime.KeepAlive(in)
-	if err := resultError(w.name.String()+map[bool]string{false: " Unwrap", true: " Wrap"}[wrap], &res); err != nil {
+	if err := serviceResult(w.name.String()+map[bool]string{false: " Unwrap", true: " Wrap"}[wrap], "awslc_keywrap_run", w.policy, &res, out); err != nil {
 		Zero(out)
 		return nil, err
 	}

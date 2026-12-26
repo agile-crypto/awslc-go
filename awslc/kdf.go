@@ -83,6 +83,7 @@ func checkHashed(op string, blocks, perBlock int) error {
 // length, the checks of its own parameters, and the one shim call.
 type kdfOp struct {
 	name      string
+	shim      string // the shim call runs, for the strict gate (shimClass)
 	digest    DigestName
 	hasDigest bool
 	n         int
@@ -106,7 +107,7 @@ func checkHKDF(op string, digest DigestName, info []byte, n int) func() error {
 // n is at most 255 digest lengths, and len(info) × the blocks of output at most 1 GiB. Every input crosses
 // into C as a pointer to the caller's memory, in one call; nothing is copied into C.
 func (c *Context) HKDF(digest DigestName, secret, salt, info []byte, n int) ([]byte, error) {
-	out, err := c.kdf(kdfOp{name: "HKDF", digest: digest, hasDigest: true, n: n,
+	out, err := c.kdf(kdfOp{name: "HKDF", shim: "awslc_hkdf", digest: digest, hasDigest: true, n: n,
 		check: checkHKDF("HKDF", digest, info, n),
 		call: func(out *C.uint8_t) C.awslc_res {
 			return C.awslc_hkdf(C.int(digest), bytesPtr(secret), C.size_t(len(secret)), bytesPtr(salt),
@@ -121,7 +122,7 @@ func (c *Context) HKDF(digest DigestName, secret, salt, info []byte, n int) ([]b
 // HKDFExpand derives n bytes from prk, an already uniform key (an HKDF extract output), with RFC 5869's
 // expand step only. The bounds are HKDF's.
 func (c *Context) HKDFExpand(digest DigestName, prk, info []byte, n int) ([]byte, error) {
-	out, err := c.kdf(kdfOp{name: "HKDFExpand", digest: digest, hasDigest: true, n: n,
+	out, err := c.kdf(kdfOp{name: "HKDFExpand", shim: "awslc_hkdf_expand", digest: digest, hasDigest: true, n: n,
 		check: checkHKDF("HKDFExpand", digest, info, n),
 		call: func(out *C.uint8_t) C.awslc_res {
 			return C.awslc_hkdf_expand(C.int(digest), bytesPtr(prk), C.size_t(len(prk)), bytesPtr(info),
@@ -149,7 +150,7 @@ func checkPBKDF2(digest DigestName, iterations, n int) error {
 // million, and since every iteration runs once per digest-sized block of output, iterations × blocks is at
 // most ten million too: a ten-million-iteration call derives one block. len(salt) × blocks is at most 1 GiB.
 func (c *Context) PBKDF2(digest DigestName, password, salt []byte, iterations, n int) ([]byte, error) {
-	out, err := c.kdf(kdfOp{name: "PBKDF2", digest: digest, hasDigest: true, n: n,
+	out, err := c.kdf(kdfOp{name: "PBKDF2", shim: "awslc_pbkdf2", digest: digest, hasDigest: true, n: n,
 		check: func() error {
 			if err := checkPBKDF2(digest, iterations, n); err != nil {
 				return err
@@ -171,7 +172,7 @@ func (c *Context) PBKDF2(digest DigestName, password, salt []byte, iterations, n
 // passes hash the salt once per 32 bytes of lanes, and the 128·r·p bytes of lanes once per 32 bytes of
 // output: each product is at most 1 GiB.
 func (c *Context) Scrypt(password, salt []byte, N, r, p, n int) ([]byte, error) {
-	out, err := c.kdf(kdfOp{name: "Scrypt", n: n,
+	out, err := c.kdf(kdfOp{name: "Scrypt", shim: "awslc_scrypt", n: n,
 		check: func() error {
 			if err := checkScrypt(N, r, p); err != nil {
 				return err
@@ -245,7 +246,7 @@ func checkSSKDF(op string, digest DigestName, secret, info []byte, n int) error 
 // digest). secret must not be empty; info is FixedInfo and may be empty. len(secret) × the output blocks,
 // and len(info) × the output blocks, are each at most 1 GiB.
 func (c *Context) SSKDFDigest(digest DigestName, secret, info []byte, n int) ([]byte, error) {
-	out, err := c.kdf(kdfOp{name: "SSKDFDigest", digest: digest, hasDigest: true, n: n,
+	out, err := c.kdf(kdfOp{name: "SSKDFDigest", shim: "awslc_sskdf_digest", digest: digest, hasDigest: true, n: n,
 		check: func() error { return checkSSKDF("SSKDFDigest", digest, secret, info, n) },
 		call: func(out *C.uint8_t) C.awslc_res {
 			return C.awslc_sskdf_digest(C.int(digest), bytesPtr(secret), C.size_t(len(secret)), bytesPtr(info),
@@ -260,7 +261,7 @@ func (c *Context) SSKDFDigest(digest DigestName, secret, info []byte, n int) ([]
 // over digest). An empty salt is the all-zero salt of the digest's block size; a salt is at most SHRT_MAX
 // (32767) bytes, as AWS-LC's. The secret and info bounds are SSKDFDigest's.
 func (c *Context) SSKDFHMAC(digest DigestName, secret, info, salt []byte, n int) ([]byte, error) {
-	out, err := c.kdf(kdfOp{name: "SSKDFHMAC", digest: digest, hasDigest: true, n: n,
+	out, err := c.kdf(kdfOp{name: "SSKDFHMAC", shim: "awslc_sskdf_hmac", digest: digest, hasDigest: true, n: n,
 		check: func() error {
 			if err := checkSSKDF("SSKDFHMAC", digest, secret, info, n); err != nil {
 				return err
@@ -284,7 +285,7 @@ func (c *Context) SSKDFHMAC(digest DigestName, secret, info, salt []byte, n int)
 // digest as the PRF, a 32-bit big-endian counter before info. It is the one KBKDF mode AWS-LC has. secret
 // must not be empty; len(info) × the output blocks is at most 1 GiB (the key is installed once).
 func (c *Context) KBKDF(digest DigestName, secret, info []byte, n int) ([]byte, error) {
-	out, err := c.kdf(kdfOp{name: "KBKDF", digest: digest, hasDigest: true, n: n,
+	out, err := c.kdf(kdfOp{name: "KBKDF", shim: "awslc_kbkdf_ctr_hmac", digest: digest, hasDigest: true, n: n,
 		check: func() error {
 			if len(secret) == 0 {
 				return errNoSecret
@@ -325,7 +326,7 @@ func (c *Context) kdf(op kdfOp) ([]byte, error) {
 		}
 		buf := make([]byte, op.n)
 		res := op.call((*C.uint8_t)(unsafe.Pointer(&buf[0])))
-		if err := resultError(op.name, &res); err != nil {
+		if err := serviceResult(op.name, op.shim, c.policy, &res, buf); err != nil {
 			return err
 		}
 		out = buf

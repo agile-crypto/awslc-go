@@ -31,7 +31,7 @@ func (c *Context) GenerateKeyInto(sb *SecureBuffer) error {
 	return c.open(func() error {
 		return sb.with(func(data *C.uint8_t, n int) error {
 			res := C.awslc_rand_into(data, C.size_t(n))
-			return resultError("GenerateKeyInto", &res)
+			return serviceResult("GenerateKeyInto", "awslc_rand_into", c.policy, &res, unsafe.Slice((*byte)(unsafe.Pointer(data)), n))
 		})
 	})
 }
@@ -145,7 +145,7 @@ func WrapKey(kek *KeyWrap, sb *SecureBuffer) ([]byte, error) {
 			}
 			buf := make([]byte, (n+7)/8*8+kwpOverhead)
 			res := C.awslc_keywrap_run(ks, 1, 1, data, C.size_t(n), cbytes(buf), C.size_t(len(buf)))
-			if err := resultError("WrapKey", &res); err != nil {
+			if err := serviceResult("WrapKey", "awslc_keywrap_run", kek.policy, &res, buf); err != nil {
 				return err
 			}
 			out = buf[:res.outlen]
@@ -169,7 +169,7 @@ func (k *Key) MarshalPrivateKeyWrapped(kek *KeyWrap) ([]byte, error) {
 			// the real length.
 			buf := make([]byte, C.AWSLC_MARSHAL_CAP+kwpOverhead)
 			res := C.awslc_marshal_pkcs8_wrapped(p, ks, cbytes(buf), C.size_t(len(buf)))
-			if err := resultError("MarshalPrivateKeyWrapped", &res); err != nil {
+			if err := serviceResult("MarshalPrivateKeyWrapped", "awslc_marshal_pkcs8_wrapped", kek.policy, &res, buf); err != nil {
 				return err
 			}
 			out = buf[:res.outlen]
@@ -201,7 +201,7 @@ func UnwrapKeyInto(kek *KeyWrap, blob []byte, sb *SecureBuffer) (int, error) {
 			// The shim gets all of sb: it writes the candidate key before it checks the integrity value, and
 			// wipes all of sb on failure; on success it zeroes sb past the key.
 			res := C.awslc_keywrap_run(ks, 1, 0, cbytes(blob), C.size_t(len(blob)), data, C.size_t(n))
-			if err := resultError("UnwrapKeyInto", &res); err != nil {
+			if err := serviceResult("UnwrapKeyInto", "awslc_keywrap_run", kek.policy, &res, unsafe.Slice((*byte)(unsafe.Pointer(data)), n)); err != nil {
 				return err
 			}
 			out = int(res.outlen)

@@ -48,6 +48,7 @@ type stream struct {
 	opts    C.awslc_sign_opts // RSA and EC options: no Go pointer in it
 	size    int
 	alg     KeyAlgorithm
+	policy  Policy // the key's policy, copied when the stream is made (R4)
 	verify  bool
 	done    bool
 	cleanup runtime.Cleanup
@@ -77,7 +78,7 @@ func newStream(op string, k *Key, opts *SignOptions, verify bool) (*stream, erro
 		if err := resultError(op, &res); err != nil {
 			return err
 		}
-		s = &stream{c: sc, opts: c, size: k.size, alg: k.alg, verify: verify}
+		s = &stream{c: sc, opts: c, size: k.size, alg: k.alg, policy: k.policy, verify: verify}
 		s.cleanup = runtime.AddCleanup(s, func(sc streamC) { C.awslc_stream_free(sc.md, sc.pkey) }, sc)
 		return nil
 	})
@@ -182,7 +183,7 @@ func (s *Signer) Sign() ([]byte, error) {
 	buf := make([]byte, st.size)
 	res := C.awslc_stream_sign_final(st.c.md, &st.opts, cbytes(buf), C.size_t(len(buf)))
 	st.done = true
-	if err := resultError("Signer.Sign", &res); err != nil {
+	if err := serviceResult("Signer.Sign", "awslc_stream_sign_final", st.policy, &res, buf); err != nil {
 		return nil, err
 	}
 	return buf[:res.outlen], nil
@@ -217,7 +218,7 @@ func (v *Verifier) Verify(sig []byte) error {
 		return ErrVerification
 	}
 	res := C.awslc_stream_verify_final(st.c.md, &st.opts, cbytes(sig), C.size_t(len(sig)))
-	return resultError("Verifier.Verify", &res)
+	return serviceResult("Verifier.Verify", "awslc_stream_verify_final", st.policy, &res)
 }
 
 // Close releases the verifier and its reference to the key. It is idempotent.

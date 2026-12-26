@@ -143,7 +143,7 @@ func (h *Hash) Sum(b []byte) []byte {
 	}
 	var out [C.EVP_MAX_MD_SIZE]byte
 	res := C.awslc_hash_sum(h.ctx, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if err := resultError("Hash.Sum", &res); err != nil {
+	if err := serviceResult("Hash.Sum", "awslc_hash_sum", h.policy, &res, out[:]); err != nil {
 		h.latch(err)
 		return b
 	}
@@ -169,7 +169,7 @@ func (h *Hash) SumXOF(n int) ([]byte, error) {
 	}
 	out := make([]byte, n)
 	res := C.awslc_hash_xof(h.ctx, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(n))
-	if err := resultError("Hash.SumXOF", &res); err != nil {
+	if err := serviceResult("Hash.SumXOF", "awslc_hash_xof", h.policy, &res, out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -236,7 +236,7 @@ func Digest(name DigestName, data []byte) ([]byte, error) {
 	var out [C.EVP_MAX_MD_SIZE]byte
 	res := C.awslc_digest_oneshot(C.int(name), bytesPtr(data), C.size_t(len(data)),
 		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
-	if err := resultError("Digest("+name.String()+")", &res); err != nil {
+	if err := serviceResult("Digest("+name.String()+")", "awslc_digest_oneshot", General, &res, out[:]); err != nil {
 		return nil, err
 	}
 	return append([]byte(nil), out[:res.outlen]...), nil
@@ -257,7 +257,7 @@ func DigestXOF(name DigestName, data []byte, n int) ([]byte, error) {
 	out := make([]byte, n)
 	res := C.awslc_digest_xof_oneshot(C.int(name), bytesPtr(data), C.size_t(len(data)),
 		(*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(n))
-	if err := resultError("DigestXOF("+name.String()+")", &res); err != nil {
+	if err := serviceResult("DigestXOF("+name.String()+")", "awslc_digest_xof_oneshot", General, &res, out); err != nil {
 		return nil, err
 	}
 	return out, nil
