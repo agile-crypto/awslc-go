@@ -206,15 +206,21 @@ func (p *Probe) scanRange(mem *os.File, lo, hi uint64, name string, hits []Hit) 
 	return hits
 }
 
-// indexNoVector is bytes.Index(s, needle) without ever holding the needle in a register. bytes.Index keeps
-// the first 16 bytes of the needle in a vector register for the whole search, and a signal that arrives
-// meanwhile (the Go runtime's own preemption signal) saves every register in a frame on the thread's signal
-// stack, which is Go heap that this scan reads: the scan then found its own needle there, about one run in
-// fifty, at the same offset of the frame every time (TestScannerIgnoresNeedleInSignalFrames). Here one
-// anchor byte of the needle is found with bytes.IndexByte (which broadcasts that one byte into a vector
-// register: not a copy of the pattern), and each candidate is compared a byte at a time, so a register never
-// holds more than one byte of the needle. The anchor is a byte that is rare in memory (not 0x00 or 0xff), so
-// pages of zeros do not make every position a candidate.
+// indexNoVector is bytes.Index(s, needle) without ever holding the needle, or a block of s, in a register.
+// A signal that arrives during the search (the Go runtime's own preemption signal) saves every register in
+// a frame on the thread's signal stack, which is Go heap that a later scan reads. bytes.Index keeps the first
+// 16 bytes of the needle in a vector register for the whole search: the scan then found its own needle
+// there, about one run in fifty (TestScannerIgnoresNeedleInSignalFrames). bytes.IndexByte loads s 32 bytes at
+// a time into vector registers: when s holds a copy of the pattern, a signal frame then holds it too, and the
+// next scan finds there the copy the last scan found (TestScannerLeavesNoCopyOfWhatItFound). Here one anchor
+// byte of the needle is found by a loop that loads s a byte at a time, and each candidate is compared a byte
+// at a time, so a register never holds more than one byte of the needle or of s. The anchor is a byte that
+// is rare in memory (not 0x00 or 0xff), so pages of zeros do not make every position a candidate. It reads
+// only the scan buffer, which this goroutine alone writes, so it is not instrumented by the race detector
+// (go:norace): instrumented, its byte loads made one scan of the process about six times slower under -race
+// (1.3 s instead of 0.22 s for 420 MB on linux/amd64; bytes.IndexByte took 0.11 s).
+//
+//go:norace
 func indexNoVector(s, needle []byte) int {
 	n := len(needle)
 	if len(s) < n {
@@ -231,13 +237,12 @@ func indexNoVector(s, needle []byte) int {
 		return bytes.Index(s, needle) // a needle of only 0x00 and 0xff bytes: no pattern the probes make
 	}
 	anchor := needle[a]
-	last := len(s) - n // the last start position
-	for i := a; i <= last+a; {
-		j := bytes.IndexByte(s[i:last+a+1], anchor)
-		if j < 0 {
-			return -1
+	last := len(s) - n                  // the last start position
+	for j, b := range s[a : last+a+1] { // range: no bounds check per byte
+		if b != anchor {
+			continue
 		}
-		start := i + j - a
+		start := j
 		k := 0
 		for k < n && s[start+k] == needle[k] {
 			k++
@@ -245,7 +250,6 @@ func indexNoVector(s, needle []byte) int {
 		if k == n {
 			return start
 		}
-		i += j + 1
 	}
 	return -1
 }
