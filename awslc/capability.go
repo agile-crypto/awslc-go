@@ -66,6 +66,20 @@ func (c *Context) VerifyCapability(cap Capability) error {
 	return nil
 }
 
+// trialOutputHook, when a test sets it, is given the output of the second half of each trial's round trip
+// (the plaintext Open or Decrypt returned, the secret Decapsulate or the second Derive returned) before it
+// is compared with what the first half produced, so the test can make a call that succeeded return other
+// bytes (TestCapabilityTrialRejectsDifferentOutput). It is nil outside tests.
+var trialOutputHook func(got []byte)
+
+// sameOutput reports whether the second half of a round trip returned what the first half produced.
+func sameOutput(got, want []byte) bool {
+	if trialOutputHook != nil {
+		trialOutputHook(got)
+	}
+	return bytes.Equal(got, want)
+}
+
 // inFIPSTable reports whether cap equals an entry of the FIPS table.
 func inFIPSTable(cap Capability) bool {
 	for _, e := range fipsTable {
@@ -289,7 +303,7 @@ func (a AEADCapability) trial(c *Context) error {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(got, pt) {
+		if !sameOutput(got, pt) {
 			return fmt.Errorf("round trip returned different plaintext")
 		}
 		return nil
@@ -308,7 +322,7 @@ func (a AEADCapability) trial(c *Context) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(got, pt) {
+	if !sameOutput(got, pt) {
 		return fmt.Errorf("round trip returned different plaintext")
 	}
 	return nil
@@ -375,7 +389,7 @@ func (x CipherCapability) trial(c *Context) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(got, pt) {
+	if !sameOutput(got, pt) {
 		return fmt.Errorf("round trip returned different plaintext")
 	}
 	return nil
@@ -414,7 +428,7 @@ func (k KEMCapability) trial(c *Context) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(got, ss) {
+	if !sameOutput(got, ss) {
 		return fmt.Errorf("decapsulation returned a different secret")
 	}
 	return nil
@@ -483,7 +497,7 @@ func (a AgreementCapability) trial(c *Context) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(s1, s2) {
+	if !sameOutput(s2, s1) {
 		return fmt.Errorf("the two sides derived different secrets")
 	}
 	return nil

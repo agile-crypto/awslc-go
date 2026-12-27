@@ -302,3 +302,38 @@ func TestCapabilityStructuralRules(t *testing.T) {
 		t.Errorf("RSA KEM trial = %v with %d cgo calls, want an error and none", err, runtime.NumCgoCall()-before)
 	}
 }
+
+// TestCapabilityTrialRejectsDifferentOutput makes the second half of each round trip succeed but return other
+// bytes (trialOutputHook flips one bit of what it returned) and expects the trial to fail on the comparison,
+// not to report the capability as working. Without the flip each trial passes and reaches the comparison
+// exactly once. These are the five comparisons after a call that succeeded: random-nonce Open, Open, Decrypt,
+// Decapsulate and the second Derive.
+func TestCapabilityTrialRejectsDifferentOutput(t *testing.T) {
+	defer func() { trialOutputHook = nil }()
+	for _, c := range []struct {
+		cap  Capability
+		want string
+	}{
+		{AEADCapability{Cipher: AES128GCM, RandomNonce: true}, "different plaintext"},
+		{AEADCapability{Cipher: AES128GCM}, "different plaintext"},
+		{CipherCapability{Cipher: AES128CBC}, "different plaintext"},
+		{KEMCapability{Key: MLKEM768}, "different secret"},
+		{AgreementCapability{Key: EC, Curve: P256}, "different secrets"},
+	} {
+		calls := 0
+		trialOutputHook = func([]byte) { calls++ }
+		if err := c.cap.trial(Default); err != nil || calls != 1 {
+			t.Errorf("%s: trial = %v with %d comparisons, want nil with 1", c.cap.describe(), err, calls)
+		}
+		calls = 0
+		trialOutputHook = func(got []byte) {
+			calls++
+			got[0] ^= 1
+		}
+		err := c.cap.trial(Default)
+		if err == nil || !strings.Contains(err.Error(), c.want) || calls != 1 {
+			t.Errorf("%s: trial with a changed output = %v after %d comparisons, want %q after 1", c.cap.describe(), err, calls, c.want)
+		}
+		trialOutputHook = nil
+	}
+}

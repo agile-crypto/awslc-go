@@ -264,3 +264,73 @@ func TestScannerLeavesNoCopyOfWhatItFound(t *testing.T) {
 		}
 	}
 }
+
+// TestScanRangeChunkBoundaries runs scanRange over a file, which it reads as it reads /proc/self/mem, through
+// the probe's real 1 MiB scan buffer. Each chunk after the first starts len(needle)-1 bytes before the end of
+// the one before it, so a copy that straddles a chunk boundary is read whole by exactly one chunk and a copy
+// in the overlap is not counted twice. The plants are: a copy at the first byte of the range (offset zero of
+// the first chunk), a copy at the first byte of the second chunk (which also straddles the first boundary by
+// len(needle)-1 bytes), copies straddling the next boundaries by 1 and by half the needle, a copy that ends
+// on the last byte of a chunk (in the next chunk's overlap but not whole in it), and a copy that ends on the
+// last byte of the range. The test expects one hit at each planted address and nothing else.
+func TestScanRangeChunkBoundaries(t *testing.T) {
+	p := New(t, maskedRandom(t, 64))
+	needle := p.needle[headSkip:]
+	n := uint64(len(needle))
+	step := uint64(scanBufSize) - (n - 1)                      // how far each chunk starts after the one before it
+	lo := uint64(3 * 4096)                                     // a range that does not start at offset 0
+	c := func(i uint64) uint64 { return lo + i*step }          // the first byte of chunk i
+	end := func(i uint64) uint64 { return c(i) + scanBufSize } // one past the last byte of chunk i
+	hi := end(4) + 100
+	plants := []uint64{
+		lo,           // offset zero of the first chunk
+		c(1),         // offset zero of the second chunk: straddles the first boundary by n-1 bytes
+		end(1) - 1,   // straddles the second boundary by 1 byte
+		end(2) - n/2, // straddles the third boundary by half the needle
+		end(3) - n,   // ends on the last byte of chunk 3, inside chunk 4's overlap
+		hi - n,       // ends on the last byte of the range
+	}
+	if c(1) != end(0)-(n-1) {
+		t.Fatalf("setup: chunk 1 starts at %d, want %d", c(1), end(0)-(n-1))
+	}
+
+	p.Plain(p.needle)
+	defer clear(p.needle)
+	f, err := os.CreateTemp(t.TempDir(), "scan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	data := make([]byte, hi+4096) // zeros, and a page past hi that the scan must not read
+	for _, at := range plants {
+		copy(data[at:], needle)
+	}
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	var reads [][2]uint64
+	readHook = func(off, want uint64) { reads = append(reads, [2]uint64{off, want}) }
+	defer func() { readHook = nil }()
+	hits := p.scanRange(f, lo, hi, "file", nil)
+
+	got := make([]uint64, len(hits))
+	for i, h := range hits {
+		got[i] = uint64(h.Addr)
+		if h.Region != "file" {
+			t.Errorf("hit %d is in %q, want \"file\"", i, h.Region)
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(plants) {
+		t.Errorf("hits at %v, want one at each planted address %v", got, plants)
+	}
+	for i, r := range reads {
+		if r[0] != c(uint64(i)) {
+			t.Errorf("read %d starts at %d, want %d (chunk %d)", i, r[0], c(uint64(i)), i)
+		}
+	}
+	if last := reads[len(reads)-1]; last[0]+last[1] != hi {
+		t.Errorf("the last read ends at %d, want hi %d", last[0]+last[1], hi)
+	}
+	t.Logf("%d reads of up to %d bytes, each %d after the last; hits at %v", len(reads), scanBufSize, step, got)
+}
