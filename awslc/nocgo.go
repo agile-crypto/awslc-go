@@ -548,3 +548,65 @@ func (w *KeyWrap) Unwrap(wrapped []byte) ([]byte, error) { return nil, ErrUnavai
 
 // Close returns nil.
 func (w *KeyWrap) Close() error { return nil }
+
+// Capability is a configuration to check; in a build without cgo every check returns ErrUnavailable.
+type Capability interface {
+	describe() string
+}
+
+// SignatureCapability is a signature configuration.
+type SignatureCapability struct {
+	Key           KeyAlgorithm
+	Curve         Curve
+	Digest        DigestName
+	Format        SignatureFormat
+	Padding       RSAPadding
+	RSABits       int
+	Prehash       bool
+	Deterministic bool
+	Context       bool
+}
+
+func (SignatureCapability) describe() string { return "signature" }
+
+// AEADCapability is an authenticated cipher configuration.
+type AEADCapability struct {
+	Cipher      CipherName
+	KeyBytes    int
+	IVBytes     int
+	TagBytes    int
+	RandomNonce bool
+}
+
+func (AEADCapability) describe() string { return "AEAD" }
+
+// CipherCapability is an AES-CBC or AES-CTR configuration.
+type CipherCapability struct {
+	Cipher   CipherName
+	KeyBytes int
+	Padding  PaddingScheme
+}
+
+func (CipherCapability) describe() string { return "cipher" }
+
+// KEMCapability is key encapsulation with a key type.
+type KEMCapability struct {
+	Key KeyAlgorithm
+}
+
+func (KEMCapability) describe() string { return "KEM" }
+
+// AgreementCapability is key agreement.
+type AgreementCapability struct {
+	Key          KeyAlgorithm
+	Curve        Curve
+	CofactorMode bool
+}
+
+func (AgreementCapability) describe() string { return "agreement" }
+
+// Supports returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) Supports(cap Capability) error { return c.open(unavailable) }
+
+// VerifyCapability returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) VerifyCapability(cap Capability) error { return c.open(unavailable) }
