@@ -41,6 +41,9 @@ func (c *Context) GenerateKeyInto(sb *SecureBuffer) error {
 func (c *Context) NewAEADFromSecure(name CipherName, sb *SecureBuffer, opts ...AEADOption) (*AEAD, error) {
 	var a *AEAD
 	err := c.open(func() error {
+		if err := aeadUnavailable(name); err != nil {
+			return fmt.Errorf("awslc: NewAEADFromSecure: %w", err)
+		}
 		return sb.with(func(data *C.uint8_t, n int) error {
 			keyLen, _, ok := aeadKeyLen(name)
 			if !ok {

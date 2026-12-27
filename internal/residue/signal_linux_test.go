@@ -5,10 +5,14 @@ package residue
 import (
 	"bytes"
 	"crypto/rand"
+	"fmt"
 	"os"
+	"runtime"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // TestScannerIgnoresNeedleInSignalFrames expects no hit when nothing but the probe holds the pattern while
@@ -41,6 +45,129 @@ func TestScannerIgnoresNeedleInSignalFrames(t *testing.T) {
 	for i := 0; i < 400; i++ {
 		if hits := p.Count(t); len(hits) != 0 {
 			t.Fatalf("scan %d: hits with nothing planted, signals arriving during the scan: %v", i, hits)
+		}
+	}
+}
+
+// TestScannerNeverReadsItsOwnMappings expects Count to read no byte of the probe's own mappings (the plain
+// needle and the scan buffer). Reading the needle's mapping puts the plain pattern in the scan buffer, and
+// the search's vector loads of that chunk (bytes.IndexByte) then hold the pattern in a register; a signal
+// that arrives meanwhile saves that register in a frame on the thread's signal stack, which is Go heap, and
+// a later scan finds the pattern there. Dropping the hits that fall inside the probe's mappings, after the
+// read, cannot help: the copy is in the signal frame, outside them.
+func TestScannerNeverReadsItsOwnMappings(t *testing.T) {
+	p := New(t, maskedRandom(t, 48))
+	own := p.ownRanges()
+	if len(own) != 2 {
+		t.Fatalf("ownRanges = %v, want the needle's and the scan buffer's mappings", own)
+	}
+	pg := uint64(os.Getpagesize())
+	for _, o := range own {
+		if o[0]%pg != 0 || o[1]%pg != 0 || o[1] <= o[0] {
+			t.Fatalf("own range [%#x, %#x) is not whole pages: the rest of its page would be read", o[0], o[1])
+		}
+	}
+	var bad []string
+	reads := 0
+	readHook = func(off, n uint64) {
+		reads++
+		for _, o := range own {
+			if off < o[1] && o[0] < off+n {
+				bad = append(bad, fmt.Sprintf("read [%#x, %#x) overlaps [%#x, %#x)", off, off+n, o[0], o[1]))
+			}
+		}
+	}
+	defer func() { readHook = nil }()
+	_ = p.Count(t)
+	if reads == 0 {
+		t.Fatal("Count read nothing")
+	}
+	if len(bad) != 0 {
+		t.Fatalf("Count read the probe's own mappings: %v", bad)
+	}
+}
+
+// TestScannerFindsPatternNextToItsOwnMappings plants the pattern on both sides of the probe's mappings, in
+// the same anonymous region as them, and expects the scan to find every copy and nothing else: the probe's
+// mappings are cut out of a region, the rest of the region is still read. The test maps one contiguous region
+// itself, [plant][needle][plant][plant][scan buffer][plant], and puts the probe's needle and scan buffer
+// inside it, so the layout does not depend on which addresses next to a kernel-chosen mapping are free. One
+// mmap is one region of /proc/self/maps: the case where the kernel merged the probe's mappings with their
+// neighbours.
+func TestScannerFindsPatternNextToItsOwnMappings(t *testing.T) {
+	if !RunInChild(t) {
+		return
+	}
+	masked := maskedRandom(t, 48)
+	pg := os.Getpagesize()
+	nlen := (len(masked) + pg - 1) / pg * pg
+	nAt := pg                // the needle's pages
+	bAt := nAt + nlen + 2*pg // the scan buffer
+	size := bAt + scanBufSize + pg
+	region, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Munmap(region)
+	p := &Probe{
+		masked: masked,
+		needle: region[nAt : nAt+len(masked) : nAt+nlen],
+		buf:    region[bAt : bAt+scanBufSize : bAt+scanBufSize],
+	}
+	base := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(region))))
+	own := p.ownRanges()
+	want := [][2]uint64{{base + uint64(nAt), base + uint64(nAt+nlen)}, {base + uint64(bAt), base + uint64(bAt+scanBufSize)}}
+	if len(own) != 2 || own[0] != want[0] || own[1] != want[1] {
+		t.Fatalf("setup: ownRanges = %x, want %x", own, want)
+	}
+	plants := []int{nAt - pg, nAt + nlen, bAt - pg, bAt + scanBufSize}
+	defer func() {
+		for _, at := range plants {
+			clear(region[at : at+len(masked)])
+		}
+	}()
+	for _, at := range plants {
+		p.Plain(region[at:])
+	}
+	hits := p.Count(t)
+	for _, at := range plants {
+		a := base + uint64(at)
+		found := false
+		for _, h := range hits {
+			if uint64(h.Addr) == a+headSkip {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("the copy planted at %#x was not found; hits %v", a, hits)
+		}
+	}
+	if len(hits) != len(plants) {
+		t.Errorf("%d hits, want the %d planted copies: %v", len(hits), len(plants), hits)
+	}
+	t.Logf("%d copies planted next to the probe's mappings, hits %v", len(plants), hits)
+}
+
+// TestCutOut checks that cutOut removes exactly the probe's ranges from a region and keeps the rest.
+func TestCutOut(t *testing.T) {
+	own := [][2]uint64{{0x2000, 0x3000}, {0x5000, 0x6000}}
+	for _, c := range []struct {
+		lo, hi uint64
+		want   [][2]uint64
+	}{
+		{0x0000, 0x1000, [][2]uint64{{0x0000, 0x1000}}},                                     // apart
+		{0x1000, 0x2000, [][2]uint64{{0x1000, 0x2000}}},                                     // ends where own starts
+		{0x3000, 0x4000, [][2]uint64{{0x3000, 0x4000}}},                                     // starts where own ends
+		{0x2000, 0x3000, nil},                                                               // is own
+		{0x1000, 0x4000, [][2]uint64{{0x1000, 0x2000}, {0x3000, 0x4000}}},                   // own in the middle
+		{0x2000, 0x4000, [][2]uint64{{0x3000, 0x4000}}},                                     // own at the start
+		{0x1000, 0x3000, [][2]uint64{{0x1000, 0x2000}}},                                     // own at the end
+		{0x2800, 0x2900, nil},                                                               // inside own
+		{0x1000, 0x7000, [][2]uint64{{0x1000, 0x2000}, {0x3000, 0x5000}, {0x6000, 0x7000}}}, // both
+	} {
+		got := cutOut(c.lo, c.hi, own)
+		if fmt.Sprint(got) != fmt.Sprint(c.want) {
+			t.Errorf("cutOut(%#x, %#x) = %x, want %x", c.lo, c.hi, got, c.want)
 		}
 	}
 }
@@ -78,4 +205,62 @@ func TestIndexNoVectorMatchesBytesIndex(t *testing.T) {
 		cases++
 	}
 	t.Logf("%d cases agree with bytes.Index", cases)
+}
+
+// TestScannerLeavesNoCopyOfWhatItFound plants many copies of the pattern in a mapping, scans while signals hit
+// the scanning thread during the reads of that mapping, wipes and unmaps the copies, and expects the next
+// scan to find nothing. The search must not load the haystack into a vector register: a chunk that holds the
+// pattern would then be in a register, a signal saves every register in a frame on the thread's signal stack
+// (Go heap the scan reads), and the next scan finds the pattern there, the copy the scan itself made. That is
+// how TestResidueSecureExport found one copy in [anon: Go: heap] after both SecureBuffers were closed: its
+// first scan had found the copies inside them. The copies are 65 bytes apart, so each search step starts one
+// byte past a copy's anchor and the next anchor is near the start of the block it loads.
+func TestScannerLeavesNoCopyOfWhatItFound(t *testing.T) {
+	if !RunInChild(t) {
+		return
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	p := New(t, maskedRandom(t, 48))
+	pg := os.Getpagesize()
+	pid, tid := syscall.Getpid(), syscall.Gettid()
+	var on, quit atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !quit.Load() {
+			if on.Load() {
+				_ = syscall.Tgkill(pid, tid, syscall.SIGURG) // the runtime takes it and ignores it
+			}
+			time.Sleep(2 * time.Microsecond)
+		}
+	}()
+	defer func() { quit.Store(true); <-done }()
+	defer func() { readHook = nil }()
+	const rounds = 20
+	for round := 0; round < rounds; round++ {
+		m, err := syscall.Mmap(-1, 0, 64*pg, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lo := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(m))))
+		hi := lo + uint64(len(m))
+		planted := 0
+		for off := 0; off+p.Len() <= len(m); off += 65 {
+			p.Plain(m[off:])
+			planted++
+		}
+		readHook = func(off, n uint64) { on.Store(off < hi && lo < off+n) }
+		found := len(p.Count(t))
+		on.Store(false)
+		readHook = nil
+		clear(m)
+		_ = syscall.Munmap(m)
+		if found != planted {
+			t.Fatalf("round %d: %d hits, want the %d planted copies", round, found, planted)
+		}
+		if hits := p.Count(t); len(hits) != 0 {
+			t.Fatalf("round %d: hits after the planted copies were wiped and unmapped: %v", round, hits)
+		}
+	}
 }

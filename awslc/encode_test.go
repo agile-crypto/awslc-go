@@ -266,9 +266,11 @@ func TestParseMarshalRoundTrip(t *testing.T) {
 		{EC, []KeyOption{WithGroup(P384)}, 185},
 		{EC, []KeyOption{WithGroup(P521)}, 241},
 		{Ed25519, nil, 48},
-		{MLDSA44, nil, 2626},
-		{MLDSA65, nil, 4098},
-		{MLDSA87, nil, 4962},
+		// The default flavour writes OpenSSL's seed+expanded form; the FIPS flavour the expanded-only form,
+		// 38 bytes shorter (D-18 item 3).
+		{MLDSA44, nil, mldsaPKCS8Len(2626, 2588)},
+		{MLDSA65, nil, mldsaPKCS8Len(4098, 4060)},
+		{MLDSA87, nil, mldsaPKCS8Len(4962, 4924)},
 	}
 	for _, c := range cases {
 		name := c.alg.String()
@@ -425,6 +427,26 @@ func mustEqual(t *testing.T, what string, f func() ([]byte, error), want []byte)
 	}
 }
 
+// mldsaPKCS8Len is the length of an ML-DSA PKCS#8 that MarshalPKCS8 writes for a key with its seed: the
+// seed+expanded form (seedPriv bytes) in the default flavour, the expanded-only form (priv bytes) in the
+// FIPS flavour, whose module has no seed getter (D-18 item 3).
+func mldsaPKCS8Len(seedPriv, priv int) int {
+	if fipsBuild {
+		return priv
+	}
+	return seedPriv
+}
+
+// mldsaReemitted is what MarshalPKCS8 writes for an ML-DSA key that has its seed: OpenSSL's seed+expanded
+// form in the default flavour, the expanded-only form (OpenSSL's priv-only fixture for the same key) in the
+// FIPS flavour (D-18 item 3).
+func mldsaReemitted(seedPriv, privOnly []byte) []byte {
+	if fipsBuild {
+		return privOnly
+	}
+	return seedPriv
+}
+
 // TestMLDSAPKCS8Forms answers F-20 and checks Q-4. For ML-DSA-44/65/87 it parses the three PKCS#8 forms
 // OpenSSL 3.5.10 writes for one fixed key (seed only, expanded key only, seed and expanded key: the
 // mldsa/ fixtures) and checks that MarshalPKCS8 writes what OpenSSL re-emits for each (seed and expanded key
@@ -452,8 +474,8 @@ func TestMLDSAPKCS8Forms(t *testing.T) {
 				form string
 				want []byte
 			}{
-				{"seed-only", seedPriv},
-				{"seed-priv", seedPriv},
+				{"seed-only", mldsaReemitted(seedPriv, privOnly)},
+				{"seed-priv", mldsaReemitted(seedPriv, privOnly)},
 				{"priv-only", privOnly},
 			} {
 				k, err := Default.ParsePKCS8PrivateKey(f(in.form))
@@ -557,7 +579,7 @@ func TestParseRawPrivateKeyMLDSASeed(t *testing.T) {
 				t.Errorf("Type() = %v, %v; want %v", got, err, c.alg)
 			}
 			mustEqual(t, "SPKI of the seed-parsed key", k.MarshalSPKI, f("spki"))
-			mustEqual(t, "PKCS#8 of the seed-parsed key", k.MarshalPKCS8, f("seed-priv"))
+			mustEqual(t, "PKCS#8 of the seed-parsed key", k.MarshalPKCS8, mldsaReemitted(f("seed-priv"), privOnly))
 			mustEqual(t, "raw private key of the seed-parsed key", k.MarshalRawPrivateKey,
 				privOnly[len(privOnly)-rawPrivateLen[c.alg]:])
 			text, err := k.MarshalPKCS8PEM()

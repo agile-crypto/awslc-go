@@ -81,6 +81,11 @@ func TestResidueCipherDecrypt(t *testing.T) {
 func TestResidueAEADKeyAfterClose(t *testing.T) {
 	for _, name := range []CipherName{AES256GCM, ChaCha20Poly1305, AES256CCM} {
 		t.Run(name.String(), func(t *testing.T) {
+			// D-18 item 7: the FIPS flavour refuses ChaCha20-Poly1305 before any cgo call, so its key never
+			// reaches the module (the row asserts the refusal instead of the scan).
+			if fipsRefusesAEAD(t, name, func() (*AEAD, error) { return Default.NewAEAD(name, make([]byte, 32)) }) {
+				return
+			}
 			if !residue.RunInChild(t) {
 				return
 			}

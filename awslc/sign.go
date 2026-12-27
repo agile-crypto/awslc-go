@@ -151,6 +151,12 @@ func checkSignOptions(alg KeyAlgorithm, o *SignOptions) error {
 	if o.Context != nil && ed && !o.Prehash {
 		return fmt.Errorf("awslc: Ed25519ctx (a context without Prehash): %w: AWS-LC's EVP interface has no Ed25519ctx", ErrUnavailable)
 	}
+	// D-18 item 2: the FIPS module's ML-DSA sign and verify take no context (they pass none to the pure
+	// ML-DSA functions), so a non-empty one is refused here, after the length checks. An empty context is
+	// the default and works as in the default flavour.
+	if fipsBuild && mldsa && len(o.Context) > 0 {
+		return fmt.Errorf("awslc: ML-DSA with a signature context: %w in the FIPS flavour: the module signs with an empty context only", ErrUnavailable)
+	}
 	if o.Prehash && !ed {
 		return fmt.Errorf("awslc: %v has no prehash variant; SignOptions.Prehash is for Ed25519", alg)
 	}

@@ -1,13 +1,29 @@
 #!/bin/sh
-# build-awslc.sh: build the pinned AWS-LC (AWSLC_VERSION) as a static, symbol-prefixed libcrypto.a and
-# install it with an awslc-go.pc pkg-config file.
+# build-awslc.sh: build the pinned AWS-LC (AWSLC_VERSION) as a static libcrypto.a and install it with an
+# awslc-go.pc pkg-config file. Two flavours, each into its own prefix (so its own include path, DESIGN 6.2):
 #
-#   scripts/build-awslc.sh            build (or reuse) the archive, print the install prefix on the last line
+#   scripts/build-awslc.sh                      default flavour: v5.18.0, symbol-prefixed
+#   AWSLC_FLAVOUR=fips scripts/build-awslc.sh   FIPS flavour: the AWS-LC FIPS 4.0.0 module, unprefixed
 #   AWSLC_PREFIX=/some/dir scripts/build-awslc.sh
 #
-# Then: PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$PKG_CONFIG_PATH" go test ./...
+# Each run builds (or reuses) the archive and prints the install prefix on the last line. Then:
+#   PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$PKG_CONFIG_PATH" go test ./...                  (default)
+#   PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$PKG_CONFIG_PATH" go test -tags awslc_fips ./...  (FIPS)
+# with a GOCACHE of the flavour's own: Go's cgo cache kept one archive's object behind a changed include path.
 #
-# Steps:
+# FIPS flavour: the build its Security Policy (certificate #5596) section 11.1 gives, with no addition,
+# deletion or alteration of the source set:
+#   1. fetch the zip of commit AWSLC_FIPS_COMMIT and check its sha256 against AWSLC_FIPS_SHA256, the value the
+#      section gives;
+#   2. in the extracted tree: mkdir build; cd build; cmake -DFIPS=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo ..; make
+#      (the full make; -j only runs it in parallel);
+#   3. ./tool/bssl isfips must print 1, the section's check that the module operates in FIPS mode;
+#   4. install the tree's include/ and build/crypto/libcrypto.a unchanged, with an awslc-go.pc whose Cflags
+#      define BORINGSSL_FIPS (without it the service indicator reports every call approved) and whose Libs
+#      name the archive by absolute path. The module is not prefixed: no binary that links it may link
+#      ossl-go or OpenSSL.
+#
+# Default flavour, steps:
 #   1. fetch the release tarball and check its sha256 against AWSLC_VERSION;
 #   2. pass 1: an unprefixed static build, whose symbols util/read_symbols.go lists;
 #   3. pass 2: the same build with BORINGSSL_PREFIX and BORINGSSL_PREFIX_SYMBOLS (AWS-LC's BUILDING.md,
@@ -16,7 +32,8 @@
 #   4. write $AWSLC_PREFIX/lib/pkgconfig/awslc-go.pc. Its Libs name the archive by absolute path, never
 #      -L/-lcrypto: a -lcrypto next to ossl-go's -lcrypto could resolve OpenSSL's references to AWS-LC.
 #
-# Needs: curl, tar, sha256sum, cmake, ninja, a C11/C++ compiler, perl, go, nm and objcopy (binutils).
+# Needs: curl, sha256sum, cmake, a C11/C++ compiler, perl and go; for the default flavour also tar, ninja, nm
+# and objcopy (binutils); for the FIPS flavour also make.
 #
 # AWSLC_PREFIX must be new, empty, or a directory this script installed into before (it holds the stamp
 # file .awslc-go-build and the inventory .awslc-go-files); the script refuses any other directory. The
@@ -29,22 +46,44 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 ver_file="$root/AWSLC_VERSION"
 val() { sed -n "s/^$1=//p" "$ver_file" | head -n 1; }
-tag=$(val AWSLC_TAG)
-sha=$(val AWSLC_SHA256)
-sym=$(val AWSLC_PREFIX_SYMBOL)
-for v in tag sha sym; do
-  eval "x=\$$v"
-  [ -n "$x" ] || { echo "build-awslc: $ver_file has no value for $v" >&2; exit 2; }
-done
-case "$sym" in *[!A-Za-z0-9_]*) echo "build-awslc: bad AWSLC_PREFIX_SYMBOL" >&2; exit 2 ;; esac
+flavour="${AWSLC_FLAVOUR:-default}"
+case "$flavour" in
+  default)
+    tag=$(val AWSLC_TAG)
+    sha=$(val AWSLC_SHA256)
+    sym=$(val AWSLC_PREFIX_SYMBOL)
+    for v in tag sha sym; do
+      eval "x=\$$v"
+      [ -n "$x" ] || { echo "build-awslc: $ver_file has no value for $v" >&2; exit 2; }
+    done
+    case "$sym" in *[!A-Za-z0-9_]*) echo "build-awslc: bad AWSLC_PREFIX_SYMBOL" >&2; exit 2 ;; esac
+    name="$tag-default"
+    # The stamp names the release and the build recipe: a recipe change (here: the install inventory) rebuilds.
+    recipe=3
+    want="$tag $sha $sym recipe=$recipe"
+    ;;
+  fips)
+    commit=$(val AWSLC_FIPS_COMMIT)
+    sha=$(val AWSLC_FIPS_SHA256)
+    branch=$(val AWSLC_FIPS_BRANCH)
+    fipsver=$(val AWSLC_FIPS_VERSION)
+    for v in commit sha branch fipsver; do
+      eval "x=\$$v"
+      [ -n "$x" ] || { echo "build-awslc: $ver_file has no value for $v (FIPS flavour)" >&2; exit 2; }
+    done
+    case "$commit" in *[!0-9a-f]*) echo "build-awslc: bad AWSLC_FIPS_COMMIT" >&2; exit 2 ;; esac
+    tag="fips-$(echo "$commit" | cut -c1-8)"
+    name="$tag"
+    recipe=1
+    want="fips $commit $sha recipe=$recipe"
+    ;;
+  *) echo "build-awslc: unknown AWSLC_FLAVOUR '$flavour' (default or fips)" >&2; exit 2 ;;
+esac
 
-prefix="${AWSLC_PREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/awslc-go/$tag-default}"
+prefix="${AWSLC_PREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/awslc-go/$name}"
 case "$prefix" in /*) ;; *) prefix="$PWD/$prefix" ;; esac
 stamp="$prefix/.awslc-go-build"
 inventory="$prefix/.awslc-go-files"
-# The stamp names the release and the build recipe: a recipe change (here: the install inventory) rebuilds.
-recipe=3
-want="$tag $sha $sym recipe=$recipe"
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] && [ -f "$prefix/lib/libcrypto.a" ] && [ -f "$inventory" ]; then
   echo "build-awslc: $prefix is up to date" >&2
   echo "$prefix"
@@ -69,6 +108,52 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/build-awslc.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
+export GOTOOLCHAIN=local GOFLAGS=-modcacherw
+t0=$(date +%s)
+stage="$work/stage"
+
+if [ "$flavour" = fips ]; then
+  zip="$work/aws-lc-$commit.zip"
+  echo "build-awslc: fetching aws-lc $commit ($branch)" >&2
+  curl -fsSL -o "$zip" "https://github.com/aws/aws-lc/archive/$commit.zip"
+  got=$(sha256sum "$zip" | cut -d' ' -f1)
+  if [ "$got" != "$sha" ]; then
+    echo "build-awslc: sha256 mismatch for $commit.zip: got $got, AWSLC_VERSION (Security Policy 11.1) says $sha" >&2
+    exit 1
+  fi
+  (cd "$work" && cmake -E tar xf "$zip") || { echo "build-awslc: extracting $commit.zip failed" >&2; exit 1; }
+  src="$work/aws-lc-$commit"
+  [ -f "$src/CMakeLists.txt" ] || { echo "build-awslc: $commit.zip did not extract to aws-lc-$commit" >&2; exit 1; }
+  jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+  echo "build-awslc: Security Policy 11.1: cmake -DFIPS=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo ..; make (-j$jobs)" >&2
+  mkdir "$src/build"
+  (cd "$src/build" && cmake -DFIPS=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo .. && make -j"$jobs") >"$work/fips.log" 2>&1 ||
+    { tail -n 40 "$work/fips.log" >&2; exit 1; }
+  isfips=$(cd "$src/build" && ./tool/bssl isfips) || { echo "build-awslc: ./tool/bssl isfips failed" >&2; exit 1; }
+  if [ "$isfips" != 1 ]; then
+    echo "build-awslc: ./tool/bssl isfips printed '$isfips', not 1: the module is not in FIPS mode" >&2
+    exit 1
+  fi
+  echo "build-awslc: ./tool/bssl isfips: $isfips" >&2
+  mkdir -p "$stage/lib/pkgconfig"
+  cp -R "$src/include" "$stage/include"
+  cp "$src/build/crypto/libcrypto.a" "$stage/lib/libcrypto.a"
+  cat > "$stage/lib/pkgconfig/awslc-go.pc" <<EOF
+# Generated by awslc-go scripts/build-awslc.sh from AWSLC_VERSION ($branch, commit $commit): the Security
+# Policy section 11.1 build, unprefixed; ./tool/bssl isfips printed $isfips.
+prefix=$prefix
+includedir=\${prefix}/include
+libdir=\${prefix}/lib
+awslc_fips_commit=$commit
+awslc_fips_version=$fipsver
+
+Name: awslc-go
+Description: $fipsver libcrypto, static, unprefixed (FIPS 140-3 certificate 5596)
+Version: fips-${fipsver##* }
+Cflags: -I\${includedir} -DBORINGSSL_FIPS
+Libs: \${libdir}/libcrypto.a -lpthread
+EOF
+else
 tarball="$work/aws-lc-$tag.tar.gz"
 echo "build-awslc: fetching aws-lc $tag" >&2
 curl -fsSL -o "$tarball" "https://github.com/aws/aws-lc/archive/refs/tags/$tag.tar.gz"
@@ -83,9 +168,7 @@ src="$work/src"
 
 flags="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_LIBSSL=OFF -DBUILD_TOOL=OFF"
 flags="$flags -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_LIBDIR=lib"
-export GOTOOLCHAIN=local GOFLAGS=-modcacherw
 
-t0=$(date +%s)
 echo "build-awslc: pass 1 (unprefixed, for the symbol list)" >&2
 # shellcheck disable=SC2086
 cmake -GNinja -S "$src" -B "$work/b1" $flags >"$work/b1.log" 2>&1 && ninja -C "$work/b1" crypto >>"$work/b1.log" 2>&1 ||
@@ -98,7 +181,6 @@ echo "build-awslc: $(wc -l < "$work/symbols.txt") symbols to prefix with ${sym}_
 echo "build-awslc: pass 2 (BORINGSSL_PREFIX=$sym)" >&2
 # Pass 2 installs into a staging tree (DESTDIR), not into the prefix: every file this script installs is
 # first complete in $stage, and only then copied in, with the inventory of what was copied.
-stage="$work/stage"
 # shellcheck disable=SC2086
 cmake -GNinja -S "$src" -B "$work/b2" $flags -DCMAKE_INSTALL_PREFIX="$prefix" \
   -DBORINGSSL_PREFIX="$sym" -DBORINGSSL_PREFIX_SYMBOLS="$work/symbols.txt" >"$work/b2.log" 2>&1 &&
@@ -145,6 +227,7 @@ Version: $num
 Cflags: -I\${includedir} -DBORINGSSL_PREFIX=$sym
 Libs: \${libdir}/libcrypto.a -lpthread
 EOF
+fi
 
 # Install. The inventory lists every file this script installed, one path relative to the prefix per line;
 # it is the only list a rebuild deletes or overwrites from. Files a caller added anywhere under the prefix,

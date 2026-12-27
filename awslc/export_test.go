@@ -436,6 +436,10 @@ func TestSecureExportCgoCalls(t *testing.T) {
 		{"NewAEADFromSecure(AES-256-GCM)", 2, newAEADFrom(AES256GCM)},
 		{"NewAEADFromSecure(ChaCha20-Poly1305)", 2, newAEADFrom(ChaCha20Poly1305)},
 	} {
+		if c.name == "NewAEADFromSecure(ChaCha20-Poly1305)" &&
+			fipsRefusesAEAD(t, ChaCha20Poly1305, func() (*AEAD, error) { return Default.NewAEADFromSecure(ChaCha20Poly1305, sym) }) {
+			continue // D-18 item 7: refused before any cgo call in the FIPS flavour
+		}
 		before := runtime.NumCgoCall()
 		if err := c.f(); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
