@@ -129,6 +129,16 @@ func counterDelta(f func() error) (before, after uint64, err error) {
 	return before, after, err
 }
 
+// checkSameThread fails the test when a counterDelta's after read is below its before read. The counter is
+// the thread's own and only grows, so a smaller after read means the two reads ran on different threads and
+// the printed delta is not a measurement. It compares the two reads only, never a fixed value (F-66).
+func checkSameThread(t *testing.T, what string, before, after uint64) {
+	t.Helper()
+	if after < before {
+		t.Errorf("%s: counter read %d before and %d after: the two reads ran on different OS threads", what, before, after)
+	}
+}
+
 // TestStrictKeyEncodingPassesThrough checks D-12 from the binding: in a RequireApproved context the key
 // encodings pass through. For an RSA-2048, an EC P-256, an Ed25519 and an ML-DSA-65 key generated in that
 // context, MarshalPKCS8, MarshalSPKI, MarshalSEC1 (EC) and the raw public key (Ed25519, ML-DSA) succeed;
@@ -151,12 +161,17 @@ func TestStrictKeyEncodingPassesThrough(t *testing.T) {
 		{"ML-DSA-65", MLDSA65, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			// t.Run runs this in a new goroutine, which the parent's LockOSThread does not cover: lock
+			// here, or the two reads of one counterDelta may come from two threads (seen on arm64 CI).
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
 			var k *Key
 			b, a, err := counterDelta(func() (err error) { k, err = strict.GenerateKey(c.alg, c.opts...); return err })
 			if err != nil {
 				t.Fatalf("strict GenerateKey: %v", err)
 			}
 			defer k.Close()
+			checkSameThread(t, c.name+" GenerateKey", b, a)
 			t.Logf("F-56 %s GenerateKey: before %d after %d delta %d", c.name, b, a, a-b)
 			type enc struct {
 				name    string
@@ -181,12 +196,14 @@ func TestStrictKeyEncodingPassesThrough(t *testing.T) {
 				if err != nil {
 					t.Fatalf("strict %s: %v", e.name, err)
 				}
+				checkSameThread(t, c.name+" "+e.name, b, a)
 				t.Logf("F-56 %s %s: before %d after %d delta %d", c.name, e.name, b, a, a-b)
 				var p *Key
 				b, a, err = counterDelta(func() (err error) { p, err = e.parse(der); return err })
 				if err != nil {
 					t.Fatalf("strict parse of %s output: %v", e.name, err)
 				}
+				checkSameThread(t, c.name+" parse("+e.name+")", b, a)
 				t.Logf("F-56 %s parse(%s): before %d after %d delta %d", c.name, e.name, b, a, a-b)
 				if typ, err := p.Type(); err != nil || typ != c.alg {
 					t.Errorf("%s: parsed Type() = %v, %v", e.name, typ, err)
@@ -252,6 +269,7 @@ func TestStrictBracketExcludesKeyParse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: strict ParsePKCS8PrivateKey: %v", c.name, err)
 		}
+		checkSameThread(t, c.name+" ParsePKCS8PrivateKey alone", b, a)
 		t.Logf("F-56 %s ParsePKCS8PrivateKey alone (passthrough, no bracket): before %d after %d delta %d", c.name, b, a, a-b)
 		k, err := strict.ParsePKCS8PrivateKey(c.der)
 		if err != nil {
