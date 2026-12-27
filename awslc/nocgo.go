@@ -463,6 +463,14 @@ func (a *AEAD) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) { return
 // Close returns nil.
 func (a *AEAD) Close() error { return nil }
 
+// NewAEADRandomNonce returns ErrClosed on a closed or nil Context and ErrUnavailable otherwise, in a build without cgo.
+func (c *Context) NewAEADRandomNonce(name CipherName, key []byte) (*AEAD, error) {
+	return nil, c.open(func() error { return ErrUnavailable })
+}
+
+// SealRandom returns ErrUnavailable.
+func (a *AEAD) SealRandom(dst, plaintext, aad []byte) ([]byte, error) { return nil, ErrUnavailable }
+
 // PaddingScheme is the padding of a block cipher mode (CBC).
 type PaddingScheme int
 

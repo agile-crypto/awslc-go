@@ -42,6 +42,15 @@ func resultError(op string, res *C.awslc_res) error {
 	}
 }
 
+// serviceResult is resultError for a service shim (shimClass), followed by R11's gate: under RequireApproved,
+// a result the indicator did not approve has its outputs wiped and returns ErrNotApproved.
+func serviceResult(op, shim string, p Policy, res *C.awslc_res, out ...[]byte) error {
+	if err := resultError(op, res); err != nil {
+		return err
+	}
+	return gate(op, shim, p, res.approved != 0, out...)
+}
+
 func goStringOrEmpty(p *C.char) string {
 	if p == nil {
 		return ""

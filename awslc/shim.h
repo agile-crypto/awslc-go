@@ -12,9 +12,10 @@
 //
 // A shim of class `service` also reads the FIPS service indicator immediately before and after its one
 // service call (AWSLC_SERVICE) and sets `approved` from the two reads; a `passthrough` shim reads no
-// indicator and leaves `approved` 0. Key generation and the sign and verify shims (awslc_sign,
-// awslc_verify, awslc_sign_digest, awslc_verify_digest) are service shims; parse, marshal, export
-// and introspection are passthrough. The class table and the strict gate come with E1-5.
+// indicator and leaves `approved` 0. Each shim's class is in shimClass (context.go, D-12): digests, MACs,
+// KDFs, random, key generation, AEAD seal and open, cipher, key wrap, signatures, OAEP, KEM and ECDH are
+// service; parse, marshal, export, introspection, object setup, free, version and self-test are
+// passthrough. Under RequireApproved, Go refuses and wipes a service result that is not approved (R11).
 //
 // Inputs are (pointer, length) pairs over Go memory that holds no Go pointers; outputs are caller-sized Go
 // buffers, resliced in Go to res.outlen.
@@ -86,12 +87,31 @@ void awslc_clear_vector_regs(void);
 // two reads: no key parse or key construction, which move the counter themselves (F-56). It compares the
 // two reads of this bracket only, never a read with a fixed value (F-66). The module's own
 // CALL_SERVICE_AND_CHECK_APPROVED is never used: it asserts a move of exactly 1 and aborts a debug build.
-#define AWSLC_SERVICE(res, lhs, call)                              \
-  do {                                                             \
-    uint64_t awslc_before_ = FIPS_service_indicator_before_call(); \
-    (lhs) = (call);                                                \
-    uint64_t awslc_after_ = FIPS_service_indicator_after_call();   \
-    (res).approved = awslc_after_ == awslc_before_ + 1;            \
+//
+// The call may be one expression over several module calls on one context (Init && Update && Final): the
+// service, never a key parse or key construction. AWSLC_SERVICE_READS is the same bracket with its two reads
+// kept in the caller's variables, for the tests that print them; every service shim uses AWSLC_SERVICE.
+static inline int awslc_moved_by_one(uint64_t before, uint64_t after) { return after == before + 1; }
+
+// awslc_last_before and awslc_last_after are the two reads of the last bracket this thread ran, for the tests
+// that print a shim's own reads (TestStrictBracketExcludesKeyParse). They are written after the second read,
+// so they are not inside any bracket, and nothing in the binding reads them.
+extern _Thread_local uint64_t awslc_last_before, awslc_last_after;
+
+#define AWSLC_SERVICE_READS(res, lhs, call, before, after)      \
+  do {                                                          \
+    (before) = FIPS_service_indicator_before_call();            \
+    (lhs) = (call);                                             \
+    (after) = FIPS_service_indicator_after_call();              \
+    (res).approved = awslc_moved_by_one((before), (after));     \
+    awslc_last_before = (before);                               \
+    awslc_last_after = (after);                                 \
+  } while (0)
+
+#define AWSLC_SERVICE(res, lhs, call)                                         \
+  do {                                                                        \
+    uint64_t awslc_before_, awslc_after_;                                     \
+    AWSLC_SERVICE_READS(res, lhs, call, awslc_before_, awslc_after_);         \
   } while (0)
 
 // ---- The arena's destructor table (arena.go) ----
@@ -379,6 +399,11 @@ awslc_res awslc_kbkdf_ctr_hmac(int md, const uint8_t *secret, size_t secret_len,
 // unpad is AWSLC_VERIFY_FAIL.
 
 awslc_res awslc_aead_init(EVP_AEAD_CTX *ctx, int id, const uint8_t *key, size_t keylen, size_t taglen);
+// awslc_aead_init_randnonce initialises ctx for EVP_aead_aes_128_gcm_randnonce (id AES128GCM) or
+// EVP_aead_aes_256_gcm_randnonce (id AES256GCM), the module-generated-IV AES-GCM the FIPS module approves
+// for sealing (F-10, Q-3); AWS-LC has no 192-bit one (F-53). Seal (awslc_aead_seal with no nonce) writes
+// ciphertext || 16-byte tag || 12-byte nonce; Open takes the same and no nonce.
+awslc_res awslc_aead_init_randnonce(EVP_AEAD_CTX *ctx, int id, const uint8_t *key, size_t keylen);
 void awslc_aead_cleanup(EVP_AEAD_CTX *ctx);
 awslc_res awslc_aead_seal(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t cap, const uint8_t *nonce, size_t nlen,
                           const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen);
@@ -461,7 +486,7 @@ awslc_res awslc_marshal_pkcs8_into(const EVP_PKEY *key, uint8_t *out, size_t cap
 
 // awslc_marshal_pkcs8_wrapped wraps the PKCS#8 of key with RFC 5649 under the key schedules ks
 // (awslc_keywrap_init's) into out (cap bytes, at least the DER rounded up to 8 bytes plus 8) and sets
-// res.outlen. It reads no indicator, as awslc_keywrap_run does not.
+// res.outlen. Class service: its bracket holds the key wrap only, with the marshal before it (D-12).
 awslc_res awslc_marshal_pkcs8_wrapped(const EVP_PKEY *key, const uint8_t *ks, uint8_t *out, size_t cap);
 
 // AWSLC_MARSHAL_CAP is the largest PKCS#8 the marshallers make: more than RSA-16384 (about 9.4 KiB) and

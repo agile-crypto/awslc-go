@@ -27,6 +27,8 @@
 #endif
 #include <stdio.h>
 
+_Thread_local uint64_t awslc_last_before, awslc_last_after;
+
 void awslc_drain(awslc_res *res) {
   uint32_t packed;
   res->nerr = 0;
@@ -1458,23 +1460,33 @@ static awslc_res hash_final(const EVP_MD_CTX *ctx, uint8_t *out, size_t cap, siz
   EVP_MD_CTX tmp;
   EVP_MD_CTX_init(&tmp);
   res.rc = AWSLC_FAIL;
+  int ok;
   if (!EVP_MD_CTX_copy_ex(&tmp, ctx)) {
     goto out;
   }
+  // Class service: the bracket holds the final, where the module rates the digest (sha*.c, sha3.c).
   if (n == 0) {
     unsigned int len = 0;
-    if (cap < EVP_MAX_MD_SIZE || !EVP_DigestFinal_ex(&tmp, out, &len)) {
+    if (cap < EVP_MAX_MD_SIZE) {
+      goto out;
+    }
+    AWSLC_SERVICE(res, ok, EVP_DigestFinal_ex(&tmp, out, &len));
+    if (!ok) {
       goto out;
     }
     res.outlen = len;
   } else {
-    if (!EVP_DigestFinalXOF(&tmp, out, n)) {
+    AWSLC_SERVICE(res, ok, EVP_DigestFinalXOF(&tmp, out, n));
+    if (!ok) {
       goto out;
     }
     res.outlen = n;
   }
   res.rc = AWSLC_OK;
 out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
   EVP_MD_CTX_cleanse(&tmp);
   EVP_MD_CTX_cleanup(&tmp);
   AWSLC_END(res);
@@ -1521,15 +1533,21 @@ awslc_res awslc_digest_oneshot(int id, const uint8_t *p, size_t n, uint8_t *out,
   EVP_MD_CTX_init(&ctx);
   unsigned int len = 0;
   res.rc = AWSLC_FAIL;
+  int ok;
   if (md == NULL || (EVP_MD_flags(md) & EVP_MD_FLAG_XOF) || cap < EVP_MAX_MD_SIZE) {
     goto out;
   }
-  if (!EVP_DigestInit_ex(&ctx, md, NULL) || !EVP_DigestUpdate(&ctx, p, n) || !EVP_DigestFinal_ex(&ctx, out, &len)) {
+  AWSLC_SERVICE(res, ok,
+                EVP_DigestInit_ex(&ctx, md, NULL) && EVP_DigestUpdate(&ctx, p, n) && EVP_DigestFinal_ex(&ctx, out, &len));
+  if (!ok) {
     goto out;
   }
   res.outlen = len;
   res.rc = AWSLC_OK;
 out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
   EVP_MD_CTX_cleanse(&ctx);
   EVP_MD_CTX_cleanup(&ctx);
   AWSLC_END(res);
@@ -1541,15 +1559,21 @@ awslc_res awslc_digest_xof_oneshot(int id, const uint8_t *p, size_t n, uint8_t *
   EVP_MD_CTX ctx;
   EVP_MD_CTX_init(&ctx);
   res.rc = AWSLC_FAIL;
+  int ok;
   if (md == NULL || !(EVP_MD_flags(md) & EVP_MD_FLAG_XOF) || outn == 0) {
     goto out;
   }
-  if (!EVP_DigestInit_ex(&ctx, md, NULL) || !EVP_DigestUpdate(&ctx, p, n) || !EVP_DigestFinalXOF(&ctx, out, outn)) {
+  AWSLC_SERVICE(res, ok,
+                EVP_DigestInit_ex(&ctx, md, NULL) && EVP_DigestUpdate(&ctx, p, n) && EVP_DigestFinalXOF(&ctx, out, outn));
+  if (!ok) {
     goto out;
   }
   res.outlen = outn;
   res.rc = AWSLC_OK;
 out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
   EVP_MD_CTX_cleanse(&ctx);
   EVP_MD_CTX_cleanup(&ctx);
   AWSLC_END(res);
@@ -1675,11 +1699,17 @@ awslc_res awslc_mac_sum(int kind, const void *ctx, uint8_t *out, size_t cap) {
   if (cap < EVP_MAX_MD_SIZE) {
     goto out;
   }
+  // Class service: the bracket holds the final, where the module rates the MAC (hmac.c, cmac.c); the copy
+  // of the state is made before it.
+  int ok = 0;
   if (kind == AWSLC_MAC_HMAC) {
     HMAC_CTX tmp;
     HMAC_CTX_init(&tmp);
     unsigned int len = 0;
-    if (HMAC_CTX_copy_ex(&tmp, &((const awslc_hmac *)ctx)->work) && HMAC_Final(&tmp, out, &len)) {
+    if (HMAC_CTX_copy_ex(&tmp, &((const awslc_hmac *)ctx)->work)) {
+      AWSLC_SERVICE(res, ok, HMAC_Final(&tmp, out, &len));
+    }
+    if (ok) {
       res.outlen = len;
       res.rc = AWSLC_OK;
     }
@@ -1687,13 +1717,19 @@ awslc_res awslc_mac_sum(int kind, const void *ctx, uint8_t *out, size_t cap) {
   } else if (kind == AWSLC_MAC_CMAC) {
     CMAC_CTX *tmp = CMAC_CTX_new();
     size_t len = 0;
-    if (tmp != NULL && CMAC_CTX_copy(tmp, (const CMAC_CTX *)ctx) && CMAC_Final(tmp, out, &len)) {
+    if (tmp != NULL && CMAC_CTX_copy(tmp, (const CMAC_CTX *)ctx)) {
+      AWSLC_SERVICE(res, ok, CMAC_Final(tmp, out, &len));
+    }
+    if (ok) {
       res.outlen = len;
       res.rc = AWSLC_OK;
     }
     cmac_free(tmp);  // the copy holds the key schedule too
   }
 out:
+  if (res.rc != AWSLC_OK) {
+    res.approved = 0;
+  }
   AWSLC_END(res);
 }
 
@@ -1741,15 +1777,26 @@ static const EVP_MD *kdf_md(int id) {
       (res).outlen = (n);           \
     } else {                        \
       (res).rc = AWSLC_FAIL;        \
+      (res).approved = 0;           \
       OPENSSL_cleanse((out), (n));  \
     }                               \
+  } while (0)
+
+// KDF_SERVICE runs the one KDF call in the service bracket (class service), after the digest lookup.
+#define KDF_SERVICE(res, ok, m, call) \
+  do {                                \
+    (ok) = 0;                         \
+    if ((m) != NULL) {                \
+      AWSLC_SERVICE(res, ok, call);   \
+    }                                 \
   } while (0)
 
 awslc_res awslc_hkdf(int md, const uint8_t *secret, size_t secret_len, const uint8_t *salt, size_t salt_len,
                      const uint8_t *info, size_t info_len, uint8_t *out, size_t n) {
   AWSLC_BEGIN(res);
   const EVP_MD *m = kdf_md(md);
-  int ok = m != NULL && HKDF(out, n, m, secret, secret_len, salt, salt_len, info, info_len);
+  int ok;
+  KDF_SERVICE(res, ok, m, HKDF(out, n, m, secret, secret_len, salt, salt_len, info, info_len));
   KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
@@ -1758,7 +1805,8 @@ awslc_res awslc_hkdf_expand(int md, const uint8_t *prk, size_t prk_len, const ui
                             uint8_t *out, size_t n) {
   AWSLC_BEGIN(res);
   const EVP_MD *m = kdf_md(md);
-  int ok = m != NULL && HKDF_expand(out, n, m, prk, prk_len, info, info_len);
+  int ok;
+  KDF_SERVICE(res, ok, m, HKDF_expand(out, n, m, prk, prk_len, info, info_len));
   KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
@@ -1767,16 +1815,20 @@ awslc_res awslc_pbkdf2(int md, const uint8_t *password, size_t password_len, con
                        size_t salt_len, uint32_t iterations, uint8_t *out, size_t n) {
   AWSLC_BEGIN(res);
   const EVP_MD *m = kdf_md(md);
-  int ok = m != NULL &&
-           PKCS5_PBKDF2_HMAC((const char *)password, password_len, salt, salt_len, iterations, m, n, out);
+  int ok;
+  KDF_SERVICE(res, ok, m,
+              PKCS5_PBKDF2_HMAC((const char *)password, password_len, salt, salt_len, iterations, m, n, out));
   KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
 
+// scrypt is not an approved service of the module: its bracket moves the counter by the inner PBKDF2
+// passes' count or not at all, and a strict context refuses it either way unless the move is exactly 1.
 awslc_res awslc_scrypt(const uint8_t *password, size_t password_len, const uint8_t *salt, size_t salt_len,
                        uint64_t N, uint64_t r, uint64_t p, size_t max_mem, uint8_t *out, size_t n) {
   AWSLC_BEGIN(res);
-  int ok = EVP_PBE_scrypt((const char *)password, password_len, salt, salt_len, N, r, p, max_mem, out, n);
+  int ok;
+  AWSLC_SERVICE(res, ok, EVP_PBE_scrypt((const char *)password, password_len, salt, salt_len, N, r, p, max_mem, out, n));
   KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
@@ -1785,7 +1837,8 @@ awslc_res awslc_sskdf_digest(int md, const uint8_t *secret, size_t secret_len, c
                              size_t info_len, uint8_t *out, size_t n) {
   AWSLC_BEGIN(res);
   const EVP_MD *m = kdf_md(md);
-  int ok = m != NULL && SSKDF_digest(out, n, m, secret, secret_len, info, info_len);
+  int ok;
+  KDF_SERVICE(res, ok, m, SSKDF_digest(out, n, m, secret, secret_len, info, info_len));
   KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
@@ -1794,7 +1847,8 @@ awslc_res awslc_sskdf_hmac(int md, const uint8_t *secret, size_t secret_len, con
                            size_t info_len, const uint8_t *salt, size_t salt_len, uint8_t *out, size_t n) {
   AWSLC_BEGIN(res);
   const EVP_MD *m = kdf_md(md);
-  int ok = m != NULL && SSKDF_hmac(out, n, m, secret, secret_len, info, info_len, salt, salt_len);
+  int ok;
+  KDF_SERVICE(res, ok, m, SSKDF_hmac(out, n, m, secret, secret_len, info, info_len, salt, salt_len));
   KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
@@ -1803,7 +1857,8 @@ awslc_res awslc_kbkdf_ctr_hmac(int md, const uint8_t *secret, size_t secret_len,
                                size_t info_len, uint8_t *out, size_t n) {
   AWSLC_BEGIN(res);
   const EVP_MD *m = kdf_md(md);
-  int ok = m != NULL && KBKDF_ctr_hmac(out, n, m, secret, secret_len, info, info_len);
+  int ok;
+  KDF_SERVICE(res, ok, m, KBKDF_ctr_hmac(out, n, m, secret, secret_len, info, info_len));
   KDF_FINISH(res, ok, out, n);
   AWSLC_END(res);
 }
@@ -1845,13 +1900,29 @@ awslc_res awslc_aead_init(EVP_AEAD_CTX *ctx, int id, const uint8_t *key, size_t 
   AWSLC_END(res);
 }
 
+awslc_res awslc_aead_init_randnonce(EVP_AEAD_CTX *ctx, int id, const uint8_t *key, size_t keylen) {
+  AWSLC_BEGIN(res);
+  const EVP_AEAD *a = id == 1 ? EVP_aead_aes_128_gcm_randnonce() : id == 3 ? EVP_aead_aes_256_gcm_randnonce() : NULL;
+  EVP_AEAD_CTX_zero(ctx);
+  res.rc = a != NULL && EVP_AEAD_CTX_init(ctx, a, key, keylen, EVP_AEAD_DEFAULT_TAG_LENGTH, NULL) ? AWSLC_OK
+                                                                                                 : AWSLC_FAIL;
+  AWSLC_END(res);
+}
+
 void awslc_aead_cleanup(EVP_AEAD_CTX *ctx) { EVP_AEAD_CTX_cleanup(ctx); }
 
+// Seal and open, class service: the bracket holds the one EVP_AEAD_CTX_seal or EVP_AEAD_CTX_open. A
+// caller-nonce AES-GCM seal is not approved by the module (F-10); the _randnonce one is.
 awslc_res awslc_aead_seal(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t cap, const uint8_t *nonce, size_t nlen,
                           const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen) {
   AWSLC_BEGIN(res);
   size_t n = 0;
-  res.rc = EVP_AEAD_CTX_seal(ctx, out, &n, cap, nonce, nlen, in, inlen, ad, adlen) ? AWSLC_OK : AWSLC_FAIL;
+  int ok;
+  AWSLC_SERVICE(res, ok, EVP_AEAD_CTX_seal(ctx, out, &n, cap, nonce, nlen, in, inlen, ad, adlen));
+  res.rc = ok ? AWSLC_OK : AWSLC_FAIL;
+  if (!ok) {
+    res.approved = 0;
+  }
   res.outlen = n;
   AWSLC_END(res);
 }
@@ -1860,9 +1931,14 @@ awslc_res awslc_aead_open(const EVP_AEAD_CTX *ctx, uint8_t *out, size_t cap, con
                           const uint8_t *in, size_t inlen, const uint8_t *ad, size_t adlen) {
   AWSLC_BEGIN(res);
   size_t n = 0;
+  int ok;
   // EVP_AEAD_CTX_open zeroes out (all cap bytes) on any failure. Sizes were checked in Go, so a failure is a
   // ciphertext that does not authenticate.
-  res.rc = EVP_AEAD_CTX_open(ctx, out, &n, cap, nonce, nlen, in, inlen, ad, adlen) ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+  AWSLC_SERVICE(res, ok, EVP_AEAD_CTX_open(ctx, out, &n, cap, nonce, nlen, in, inlen, ad, adlen));
+  res.rc = ok ? AWSLC_OK : AWSLC_VERIFY_FAIL;
+  if (!ok) {
+    res.approved = 0;
+  }
   res.outlen = n;
   AWSLC_END(res);
 }
@@ -1909,9 +1985,15 @@ awslc_res awslc_ccm_seal(const EVP_CIPHER_CTX *t, size_t taglen, const uint8_t *
   uint8_t dummy = 0;  // CCM reads a NULL input as "finish", so an empty message passes a dummy pointer
   int l = 0;
   res.rc = AWSLC_FAIL;
-  if (!ccm_setup(&c, t, 1, taglen, NULL, nonce, nlen, inlen, ad, adlen) ||
-      !EVP_CipherUpdate(&c, out, &l, inlen > 0 ? in : &dummy, (int)inlen) ||
-      !EVP_CIPHER_CTX_ctrl(&c, EVP_CTRL_AEAD_GET_TAG, (int)taglen, out + inlen)) {
+  // Class service: the bracket holds the CCM encryption, which AWS-LC's EVP_CIPHER runs as several calls on
+  // one copied context (the template copy, the sizes, the nonce, the data, the tag); no key is parsed here.
+  int ok;
+  AWSLC_SERVICE(res, ok,
+                ccm_setup(&c, t, 1, taglen, NULL, nonce, nlen, inlen, ad, adlen) &&
+                    EVP_CipherUpdate(&c, out, &l, inlen > 0 ? in : &dummy, (int)inlen) &&
+                    EVP_CIPHER_CTX_ctrl(&c, EVP_CTRL_AEAD_GET_TAG, (int)taglen, out + inlen));
+  if (!ok) {
+    res.approved = 0;
     OPENSSL_cleanse(out, inlen + taglen);
     goto out;
   }
@@ -1932,9 +2014,14 @@ awslc_res awslc_ccm_open(const EVP_CIPHER_CTX *t, size_t taglen, const uint8_t *
   int l = 0;
   // The payload update decrypts, recomputes the tag and compares it; on a mismatch AWS-LC cleanses out
   // itself, and the shim does it again for every failure. Sizes were checked in Go, so every failure here
-  // is a ciphertext that does not authenticate.
-  if (!ccm_setup(&c, t, 0, taglen, tag, nonce, nlen, inlen, ad, adlen) ||
-      !EVP_CipherUpdate(&c, inlen > 0 ? out : &dummy, &l, inlen > 0 ? in : &dummy, (int)inlen)) {
+  // is a ciphertext that does not authenticate. Class service: the bracket holds the CCM decryption, as in
+  // awslc_ccm_seal.
+  int ok;
+  AWSLC_SERVICE(res, ok,
+                ccm_setup(&c, t, 0, taglen, tag, nonce, nlen, inlen, ad, adlen) &&
+                    EVP_CipherUpdate(&c, inlen > 0 ? out : &dummy, &l, inlen > 0 ? in : &dummy, (int)inlen));
+  if (!ok) {
+    res.approved = 0;
     if (inlen > 0) {
       OPENSSL_cleanse(out, inlen);
     }
@@ -1988,9 +2075,14 @@ awslc_res awslc_cipher_run(const EVP_CIPHER_CTX *t, int decrypt, const uint8_t *
   AWSLC_BEGIN(res);
   EVP_CIPHER_CTX c;
   EVP_CIPHER_CTX_init(&c);
-  int n = 0, m = 0;
-  if (!EVP_CIPHER_CTX_copy(&c, t) || !EVP_CipherInit_ex(&c, NULL, NULL, NULL, iv, -1) ||
-      !EVP_CipherUpdate(&c, out, &n, in, (int)inlen) || !EVP_CipherFinal_ex(&c, out + n, &m)) {
+  int n = 0, m = 0, ok = 0;
+  // Class service: the bracket holds Update and Final, where the module rates AES-CBC and AES-CTR (cipher.c,
+  // EVP_Cipher_verify_service_indicator); the template copy and the IV are set before it.
+  if (EVP_CIPHER_CTX_copy(&c, t) && EVP_CipherInit_ex(&c, NULL, NULL, NULL, iv, -1)) {
+    AWSLC_SERVICE(res, ok, EVP_CipherUpdate(&c, out, &n, in, (int)inlen) && EVP_CipherFinal_ex(&c, out + n, &m));
+  }
+  if (!ok) {
+    res.approved = 0;
     if (decrypt) {
       // Update has already written the decrypted blocks into out; none of them may stay. Lengths were
       // checked in Go, so the failure is bad padding.
@@ -2065,14 +2157,18 @@ awslc_res awslc_keywrap_run(const uint8_t *ks, int padded, int wrap, const uint8
   const AES_KEY *e = (const AES_KEY *)ks, *d = (const AES_KEY *)(ks + AWSLC_KW_SLOT);
   size_t n = 0;
   int ok;
+  // Class service: the bracket holds the one wrap or unwrap (key_wrap.c updates the indicator on success).
   if (!padded) {
-    int r = wrap ? AES_wrap_key(e, NULL, out, in, inlen) : AES_unwrap_key(d, NULL, out, in, inlen);
+    int r;
+    AWSLC_SERVICE(res, r, wrap ? AES_wrap_key(e, NULL, out, in, inlen) : AES_unwrap_key(d, NULL, out, in, inlen));
     ok = r > 0;
     n = ok ? (size_t)r : 0;
   } else {
-    ok = wrap ? kwp_wrap(e, out, cap, &n, in, inlen) : AES_unwrap_key_padded(d, out, &n, cap, in, inlen);
+    AWSLC_SERVICE(res, ok,
+                  wrap ? kwp_wrap(e, out, cap, &n, in, inlen) : AES_unwrap_key_padded(d, out, &n, cap, in, inlen));
   }
   if (!ok || n > cap) {
+    res.approved = 0;
     // An unwrap writes the candidate key before it checks the integrity value: wipe it. Sizes were checked
     // in Go, so a failed unwrap is input that does not authenticate.
     OPENSSL_cleanse(out, cap);
@@ -2302,7 +2398,13 @@ awslc_res awslc_marshal_pkcs8_wrapped(const EVP_PKEY *key, const uint8_t *ks, ui
   // RFC 5649: the DER padded to whole 8-byte blocks, plus the 8-byte integrity block. kwp_wrap builds the
   // padded payload in out itself (no allocation) and wraps it in place.
   size_t wrapped = ((len + 7) & ~(size_t)7) + 8;
-  if (wrapped > cap || !kwp_wrap((const AES_KEY *)ks, out, wrapped, &n, buf, len) || n != wrapped) {
+  int ok = 0;
+  // Class service: the bracket holds the key wrap only; the marshal above is passthrough (D-12).
+  if (wrapped <= cap) {
+    AWSLC_SERVICE(res, ok, kwp_wrap((const AES_KEY *)ks, out, wrapped, &n, buf, len));
+  }
+  if (!ok || n != wrapped) {
+    res.approved = 0;
     OPENSSL_cleanse(out, cap);
     goto out;
   }

@@ -2,7 +2,10 @@ package awslc
 
 import (
 	"errors"
+	"os"
 	"reflect"
+	"regexp"
+	"sort"
 	"testing"
 )
 
@@ -76,5 +79,73 @@ func callMethod(f reflect.Value, in []reflect.Value, variadic bool) []reflect.Va
 func TestNewContextRefusesUnknownPolicy(t *testing.T) {
 	if c, err := NewContext(Policy(99)); err == nil || c != nil {
 		t.Errorf("NewContext(Policy(99)) = %v, %v; want nil and an error", c, err)
+	}
+}
+
+// shimResultDecl matches a result-returning function of shim.h: a declaration whose return type is
+// awslc_res, the shim result (DESIGN 6.3). The void, int and pointer helpers (frees, pctx, name_info) do not
+// return a result and have no class.
+var shimResultDecl = regexp.MustCompile(`(?m)^awslc_res\s+(awslc_[a-z0-9_]+)\s*\(`)
+
+// TestEveryShimHasAClass reads shim.h and checks that every result-returning function it declares has
+// exactly one entry in shimClass, and that every entry names a function shim.h declares (R11, D-12). It
+// runs in both flavours, and in the build without cgo, which has the same table.
+func TestEveryShimHasAClass(t *testing.T) {
+	b, err := os.ReadFile("shim.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := map[string]int{}
+	for _, m := range shimResultDecl.FindAllStringSubmatch(string(b), -1) {
+		declared[m[1]]++
+	}
+	if len(declared) < 50 {
+		t.Fatalf("shim.h declares %d result-returning functions; the regexp missed them", len(declared))
+	}
+	var service, passthrough []string
+	for name, n := range declared {
+		if n != 1 {
+			t.Errorf("shim.h declares %s %d times", name, n)
+		}
+		class, ok := shimClass[name]
+		switch {
+		case !ok:
+			t.Errorf("%s has no class in shimClass", name)
+		case class == classService:
+			service = append(service, name)
+		case class == classPassthrough:
+			passthrough = append(passthrough, name)
+		default:
+			t.Errorf("%s has class %v, neither service nor passthrough", name, class)
+		}
+	}
+	for name := range shimClass {
+		if declared[name] == 0 {
+			t.Errorf("shimClass names %s, which shim.h does not declare", name)
+		}
+	}
+	sort.Strings(service)
+	sort.Strings(passthrough)
+	t.Logf("D-12: %d shims: %d service %v; %d passthrough %v", len(declared), len(service), service,
+		len(passthrough), passthrough)
+}
+
+// TestStrictRefusedInNonFIPSBuild checks that RequireApproved constructs exactly where the FIPS module is
+// linked: in the default flavour (and without cgo) NewContext(RequireApproved) returns an error that wraps
+// ErrUnavailable, and in the FIPS flavour it returns a context whose Policy is RequireApproved (R11).
+func TestStrictRefusedInNonFIPSBuild(t *testing.T) {
+	c, err := NewContext(RequireApproved)
+	if !fipsBuild {
+		if err == nil || c != nil || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("NewContext(RequireApproved) in a non-FIPS build = %v, %v; want nil and ErrUnavailable", c, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("NewContext(RequireApproved) in the FIPS flavour = %v", err)
+	}
+	defer c.Close()
+	if p, err := c.Policy(); err != nil || p != RequireApproved {
+		t.Errorf("Policy() = %v, %v; want RequireApproved", p, err)
 	}
 }

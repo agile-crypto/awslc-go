@@ -52,6 +52,7 @@ type AEAD struct {
 	closed  bool
 	name    CipherName
 	ccm     bool
+	random  bool // NewAEADRandomNonce: the module picks the nonce, which follows the tag (F-10)
 	nonce   int
 	tag     int
 	policy  Policy
@@ -238,6 +239,59 @@ func (a *AEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
 
 // SealErr is Seal with an error instead of a panic.
 func (a *AEAD) SealErr(dst, nonce, plaintext, aad []byte) ([]byte, error) {
+	if a != nil && a.random {
+		return nil, fmt.Errorf("awslc: %v from NewAEADRandomNonce takes no caller nonce: use SealRandom", a.name)
+	}
+	return a.seal(dst, nonce, plaintext, aad)
+}
+
+// NewAEADRandomNonce returns an AES-GCM AEAD whose nonce the module generates (EVP_aead_aes_*_gcm_randnonce),
+// for AES128GCM or AES256GCM with a 16- or 32-byte key: the AES-GCM encryption the FIPS module approves
+// (F-10, Q-3). AES-192-GCM has no such mode in AWS-LC (F-53) and returns ErrUnavailable, as does any other
+// name, before any cgo call. The tag is 16 bytes and the nonce 12. Seal with SealRandom; Open takes a nil
+// nonce and SealRandom's output (ciphertext || tag || nonce); Seal and SealErr are errors.
+func (c *Context) NewAEADRandomNonce(name CipherName, key []byte) (*AEAD, error) {
+	var a *AEAD
+	err := c.open(func() error {
+		if name != AES128GCM && name != AES256GCM {
+			return fmt.Errorf("awslc: NewAEADRandomNonce(%v): %w: the module-generated nonce exists for AES-128-GCM and AES-256-GCM only", name, ErrUnavailable)
+		}
+		keyLen, _, _ := aeadKeyLen(name)
+		if len(key) != keyLen {
+			return fmt.Errorf("awslc: %v takes a %d-byte key, not %d", name, keyLen, len(key))
+		}
+		buf, err := NewSecureBuffer(aeadCtxSize)
+		if err != nil {
+			return fmt.Errorf("awslc: NewAEADRandomNonce(%v): the key schedule's locked memory: %w", name, err)
+		}
+		ctx := (*C.EVP_AEAD_CTX)(unsafe.Pointer(&buf.Bytes()[0]))
+		res := C.awslc_aead_init_randnonce(ctx, C.int(name), bytesPtr(key), C.size_t(len(key)))
+		runtime.KeepAlive(key)
+		if err := resultError("NewAEADRandomNonce("+name.String()+")", &res); err != nil {
+			buf.Close()
+			return err
+		}
+		a = &AEAD{name: name, random: true, nonce: 0, tag: 16 + randomNonceLen, policy: c.policy, buf: buf, ctx: ctx}
+		a.cleanup = runtime.AddCleanup(a, aeadState.free, aeadState{a.buf, a.ctx, nil})
+		return nil
+	})
+	return a, err
+}
+
+// randomNonceLen is the length of the nonce a random-nonce AEAD appends after the tag (F-10).
+const randomNonceLen = 12
+
+// SealRandom encrypts and authenticates plaintext and aad with a nonce the module generates, and appends
+// ciphertext || 16-byte tag || 12-byte nonce to dst. Only an AEAD from NewAEADRandomNonce has it.
+func (a *AEAD) SealRandom(dst, plaintext, aad []byte) ([]byte, error) {
+	if a != nil && !a.random {
+		return nil, fmt.Errorf("awslc: %v: SealRandom needs an AEAD from NewAEADRandomNonce", a.name)
+	}
+	return a.seal(dst, nil, plaintext, aad)
+}
+
+// seal is SealErr and SealRandom: for a random-nonce AEAD the nonce is nil and the output carries it.
+func (a *AEAD) seal(dst, nonce, plaintext, aad []byte) ([]byte, error) {
 	if a == nil {
 		return nil, ErrClosed
 	}
@@ -274,7 +328,11 @@ func (a *AEAD) SealErr(dst, nonce, plaintext, aad []byte) ([]byte, error) {
 	runtime.KeepAlive(nonce)
 	runtime.KeepAlive(plaintext)
 	runtime.KeepAlive(aad)
-	if err := resultError(a.name.String()+" Seal", &res); err != nil {
+	shim := "awslc_aead_seal"
+	if a.ccm {
+		shim = "awslc_ccm_seal"
+	}
+	if err := serviceResult(a.name.String()+" Seal", shim, a.policy, &res, out); err != nil {
 		return nil, err
 	}
 	if int(res.outlen) != len(out) {
@@ -329,7 +387,11 @@ func (a *AEAD) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) {
 	runtime.KeepAlive(nonce)
 	runtime.KeepAlive(ciphertext)
 	runtime.KeepAlive(aad)
-	if err := resultError(a.name.String()+" Open", &res); err != nil {
+	shim := "awslc_aead_open"
+	if a.ccm {
+		shim = "awslc_ccm_open"
+	}
+	if err := serviceResult(a.name.String()+" Open", shim, a.policy, &res, out); err != nil {
 		Zero(out)
 		return nil, err
 	}

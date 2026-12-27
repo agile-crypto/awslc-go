@@ -34,7 +34,13 @@
 // # Contexts
 //
 // A Context is a policy (General or RequireApproved) and owns no C object. Default is General and cannot be
-// closed. RequireApproved needs the FIPS flavour; NewContext refuses it in any other build.
+// closed. RequireApproved needs the FIPS flavour; NewContext refuses it in any other build. Under
+// RequireApproved, every service the module rates (digests, MACs, KDFs, random, key generation, AEAD,
+// cipher, key wrap, signatures, OAEP, KEM, key agreement) reads the FIPS service indicator around its one
+// module call, and a result the indicator does not approve is wiped and returns ErrNotApproved. Key parse,
+// marshal, export and introspection pass through. So a strict context refuses a caller-nonce AES-GCM seal
+// (use NewAEADRandomNonce and SealRandom) and an RSA or EC SignDigest (use Sign over the message), and
+// serves Ed25519ph SignDigest.
 //
 // # Secrets in memory
 //

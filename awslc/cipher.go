@@ -270,7 +270,7 @@ func (x *Cipher) run(dst, iv, in []byte, decrypt bool) ([]byte, error) {
 	res := C.awslc_cipher_run(t, d, bytesPtr(iv), bytesPtr(in), C.size_t(len(in)), outp)
 	runtime.KeepAlive(iv)
 	runtime.KeepAlive(in)
-	if err := resultError(x.name.String()+map[bool]string{false: " Encrypt", true: " Decrypt"}[decrypt], &res); err != nil {
+	if err := serviceResult(x.name.String()+map[bool]string{false: " Encrypt", true: " Decrypt"}[decrypt], "awslc_cipher_run", x.policy, &res, out); err != nil {
 		Zero(out)
 		return nil, err
 	}

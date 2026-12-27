@@ -167,6 +167,10 @@ func (c *Context) GenerateKey(alg KeyAlgorithm, opts ...KeyOption) (*Key, error)
 		if err := resultError("GenerateKey("+alg.String()+")", &res); err != nil {
 			return err
 		}
+		if err := gate("GenerateKey("+alg.String()+")", "awslc_key_generate", c.policy, res.approved != 0); err != nil {
+			C.awslc_key_free(pkey) // an unapproved key is not handed out
+			return err
+		}
 		k = newKey(pkey, &info, c.policy)
 		return nil
 	})
