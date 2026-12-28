@@ -68,7 +68,7 @@ func newHash(name DigestName, p Policy) (*Hash, error) {
 		return nil, err
 	}
 	h := &Hash{ctx: ctx, name: name, policy: p, size: int(size), block: int(block), xof: size == 0}
-	h.cleanup = runtime.AddCleanup(h, func(ctx *C.EVP_MD_CTX) { C.awslc_hash_free(ctx) }, ctx)
+	h.cleanup = addCleanup(h, "Hash", func(ctx *C.EVP_MD_CTX) { C.awslc_hash_free(ctx) }, ctx)
 	return h, nil
 }
 

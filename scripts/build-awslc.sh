@@ -4,6 +4,8 @@
 #
 #   scripts/build-awslc.sh                      default flavour: v5.18.0, symbol-prefixed
 #   AWSLC_FLAVOUR=fips scripts/build-awslc.sh   FIPS flavour: the AWS-LC FIPS 4.0.0 module, unprefixed
+#   AWSLC_FLAVOUR=asan scripts/build-awslc.sh   the default flavour's archive built with Clang and AddressSanitizer
+#                                               (-DASAN=1), for make asan only; never a release build
 #   AWSLC_PREFIX=/some/dir scripts/build-awslc.sh
 #
 # Each run builds (or reuses) the archive and prints the install prefix on the last line. Then:
@@ -35,6 +37,15 @@
 # Needs: curl, sha256sum, cmake, a C11/C++ compiler, perl and go; for the default flavour also tar, ninja, nm
 # and objcopy (binutils); for the FIPS flavour also make.
 #
+# ASan mode (AWSLC_FLAVOUR=asan): the default flavour's steps, same release and prefix symbol, into its own
+# prefix (<tag>-asan), with CC=${ASAN_CC:-clang}, CXX=${ASAN_CXX:-clang++} and -DASAN=1. AWS-LC's CMake
+# refuses ASAN with any compiler but Clang, and a FIPS ASan build has no integrity check, so there is no FIPS
+# ASan mode. Before CMake runs, the script links a one-line program with -fsanitize=address: a Clang without
+# its ASan runtime (Debian and Ubuntu ship it in libclang-rt-<N>-dev) stops there with a message that says
+# so, rather than at CMake's Threads probe, whose test program CMake links with the same flag and which then
+# fails with "Could NOT find Threads". The asan mode prints pass 1's CMake configure output, so a CI log
+# shows the Threads probe.
+#
 # AWSLC_PREFIX must be new, empty, or a directory this script installed into before (it holds the stamp
 # file .awslc-go-build and the inventory .awslc-go-files); the script refuses any other directory. The
 # build installs into a staging tree first; a rebuild then deletes or overwrites only the files the
@@ -62,6 +73,21 @@ case "$flavour" in
     recipe=3
     want="$tag $sha $sym recipe=$recipe"
     ;;
+  asan)
+    tag=$(val AWSLC_TAG)
+    sha=$(val AWSLC_SHA256)
+    sym=$(val AWSLC_PREFIX_SYMBOL)
+    for v in tag sha sym; do
+      eval "x=\$$v"
+      [ -n "$x" ] || { echo "build-awslc: $ver_file has no value for $v" >&2; exit 2; }
+    done
+    case "$sym" in *[!A-Za-z0-9_]*) echo "build-awslc: bad AWSLC_PREFIX_SYMBOL" >&2; exit 2 ;; esac
+    name="$tag-asan"
+    recipe=1
+    asan_cc="${ASAN_CC:-clang}"
+    asan_cxx="${ASAN_CXX:-clang++}"
+    want="$tag $sha $sym asan $asan_cc $asan_cxx recipe=$recipe"
+    ;;
   fips)
     commit=$(val AWSLC_FIPS_COMMIT)
     sha=$(val AWSLC_FIPS_SHA256)
@@ -77,7 +103,7 @@ case "$flavour" in
     recipe=1
     want="fips $commit $sha recipe=$recipe"
     ;;
-  *) echo "build-awslc: unknown AWSLC_FLAVOUR '$flavour' (default or fips)" >&2; exit 2 ;;
+  *) echo "build-awslc: unknown AWSLC_FLAVOUR '$flavour' (default, fips or asan)" >&2; exit 2 ;;
 esac
 
 prefix="${AWSLC_PREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/awslc-go/$name}"
@@ -168,11 +194,29 @@ src="$work/src"
 
 flags="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_LIBSSL=OFF -DBUILD_TOOL=OFF"
 flags="$flags -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_LIBDIR=lib"
+if [ "$flavour" = asan ]; then
+  # Both passes are built the same way, so the symbol list of pass 1 is the list of the archive pass 2
+  # installs. The ASan runtime check comes first: without the runtime CMake fails later, at its Threads probe.
+  printf 'int main(void) { return 0; }\n' > "$work/asan-check.c"
+  if ! "$asan_cc" -fsanitize=address -o "$work/asan-check" "$work/asan-check.c" >"$work/asan-check.log" 2>&1; then
+    cat "$work/asan-check.log" >&2
+    echo "build-awslc: $asan_cc cannot link a program with -fsanitize=address: its ASan runtime is missing" >&2
+    echo "build-awslc: (Debian, Ubuntu: libclang-rt-<N>-dev for clang-<N>); or set ASAN_CC and ASAN_CXX" >&2
+    exit 1
+  fi
+  echo "build-awslc: asan mode: CC=$asan_cc CXX=$asan_cxx, -DASAN=1 ($("$asan_cc" --version | head -n 1))" >&2
+  export CC="$asan_cc" CXX="$asan_cxx"
+  flags="$flags -DASAN=1"
+fi
 
 echo "build-awslc: pass 1 (unprefixed, for the symbol list)" >&2
 # shellcheck disable=SC2086
-cmake -GNinja -S "$src" -B "$work/b1" $flags >"$work/b1.log" 2>&1 && ninja -C "$work/b1" crypto >>"$work/b1.log" 2>&1 ||
-  { tail -n 40 "$work/b1.log" >&2; exit 1; }
+cmake -GNinja -S "$src" -B "$work/b1" $flags >"$work/b1.log" 2>&1 || { tail -n 40 "$work/b1.log" >&2; exit 1; }
+if [ "$flavour" = asan ]; then
+  echo "build-awslc: asan mode: pass 1 CMake configure output:" >&2
+  sed 's/^/  cmake: /' "$work/b1.log" >&2
+fi
+ninja -C "$work/b1" crypto >>"$work/b1.log" 2>&1 || { tail -n 40 "$work/b1.log" >&2; exit 1; }
 lib1=$(find "$work/b1" -name libcrypto.a | head -n 1)
 (cd "$src" && go run ./util/read_symbols.go -out "$work/symbols.txt" "$lib1") ||
   { echo "build-awslc: listing the symbols failed" >&2; exit 1; }
@@ -213,6 +257,8 @@ left=$(nm "$stage/lib/libcrypto.a" 2>/dev/null | awk 'NF >= 2 && $NF ~ /^(EVP|RS
 
 # The AWS-LC release number without the leading v, as awslc_version_string reports it.
 num=${tag#v}
+asan_desc=""
+[ "$flavour" != asan ] || asan_desc=", built with $asan_cc -fsanitize=address (-DASAN=1): for make asan only"
 mkdir -p "$stage/lib/pkgconfig"
 cat > "$stage/lib/pkgconfig/awslc-go.pc" <<EOF
 # Generated by awslc-go scripts/build-awslc.sh from AWSLC_VERSION ($tag, commit $(val AWSLC_COMMIT)).
@@ -222,7 +268,7 @@ libdir=\${prefix}/lib
 awslc_prefix=$sym
 
 Name: awslc-go
-Description: AWS-LC $tag libcrypto, static, symbols prefixed with ${sym}_
+Description: AWS-LC $tag libcrypto, static, symbols prefixed with ${sym}_$asan_desc
 Version: $num
 Cflags: -I\${includedir} -DBORINGSSL_PREFIX=$sym
 Libs: \${libdir}/libcrypto.a -lpthread

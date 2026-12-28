@@ -77,7 +77,7 @@ func newMAC(algorithm MACName, key []byte, p MACParams, pol Policy) (*MAC, error
 		return nil, err
 	}
 	m := &MAC{ctx: ctx, kind: algorithm, policy: pol, size: int(size), block: int(block)}
-	m.cleanup = runtime.AddCleanup(m, func(x macCtx) { C.awslc_mac_free(x.kind, x.ctx) }, macCtx{C.int(algorithm), ctx})
+	m.cleanup = addCleanup(m, "MAC", func(x macCtx) { C.awslc_mac_free(x.kind, x.ctx) }, macCtx{C.int(algorithm), ctx})
 	return m, nil
 }
 

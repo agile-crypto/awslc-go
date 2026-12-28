@@ -127,7 +127,7 @@ func newKey(pkey *C.EVP_PKEY, info *C.awslc_key_info, p Policy) *Key {
 	if k.alg == Ed25519 {
 		k.bits = ed25519Bits
 	}
-	k.cleanup = runtime.AddCleanup(k, func(p *C.EVP_PKEY) { C.awslc_key_free(p) }, pkey)
+	k.cleanup = addCleanup(k, "Key", func(p *C.EVP_PKEY) { C.awslc_key_free(p) }, pkey)
 	return k
 }
 

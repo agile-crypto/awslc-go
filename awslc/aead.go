@@ -134,7 +134,7 @@ func newAEAD(name CipherName, key []byte, p Policy, opts []AEADOption) (*AEAD, e
 		}
 		a.buf, a.ctx = buf, ctx
 	}
-	a.cleanup = runtime.AddCleanup(a, aeadState.free, aeadState{a.buf, a.ctx, a.tmpl})
+	a.cleanup = addCleanup(a, "AEAD", aeadState.free, aeadState{a.buf, a.ctx, a.tmpl})
 	return a, nil
 }
 
@@ -272,7 +272,7 @@ func (c *Context) NewAEADRandomNonce(name CipherName, key []byte) (*AEAD, error)
 			return err
 		}
 		a = &AEAD{name: name, random: true, nonce: 0, tag: 16 + randomNonceLen, policy: c.policy, buf: buf, ctx: ctx}
-		a.cleanup = runtime.AddCleanup(a, aeadState.free, aeadState{a.buf, a.ctx, nil})
+		a.cleanup = addCleanup(a, "AEAD", aeadState.free, aeadState{a.buf, a.ctx, nil})
 		return nil
 	})
 	return a, err
