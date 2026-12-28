@@ -64,15 +64,18 @@ func TestNoCleanupRan(t *testing.T) {
 		leakGC()
 		n, by := testCleanupCounts()
 		t.Logf("cleanups after dropping one of each owning type without Close: %d: %s", n, strings.Join(by, " "))
-		got := map[string]bool{}
+		got := map[string]string{}
 		for _, e := range by {
-			k, _, _ := strings.Cut(e, "=")
-			got[k] = true
+			k, v, _ := strings.Cut(e, "=")
+			got[k] = v
 		}
 		for _, k := range want {
-			if !got[k] {
-				t.Errorf("a %s dropped without Close: its AddCleanup net did not run (or was not counted)", k)
+			if got[k] != "1" {
+				t.Errorf("one %s dropped without Close: its AddCleanup net ran %q times, want 1", k, got[k])
 			}
+		}
+		if n != len(want) || len(by) != len(want) {
+			t.Errorf("cleanups counted: %d over %d types, want %d over %d", n, len(by), len(want), len(want))
 		}
 		// The leaks were on purpose: forget them so that this child's TestMain passes.
 		testResetCleanupCounts()
