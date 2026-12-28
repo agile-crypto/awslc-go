@@ -29,6 +29,11 @@ func mustNotPanic(t *testing.T, name string, fn func()) {
 	fn()
 }
 
+// closeIf closes what a constructor returned: an abuse input a constructor accepts (an HMAC with an empty
+// key is valid) must not leak, or leakcheck finds the AddCleanup net that frees it. Every Close is nil-safe
+// (TestAbuseNilReceivers), so a nil result needs no check.
+func closeIf[T interface{ Close() error }](v T, _ error) { v.Close() }
+
 // wantClosed is mustNotPanic for a call on a nil or closed handle: it must return ErrClosed.
 func wantClosed(t *testing.T, name string, fn func() error) {
 	t.Helper()
@@ -155,8 +160,8 @@ func TestAbuseNilReceivers(t *testing.T) {
 		"nilBuf.Len":         func() { _ = nilBuf.Len() },
 		"nilBuf.Close":       func() { _ = nilBuf.Close() },
 		"GenerateKeyInto":    func() { _ = Default.GenerateKeyInto(nilBuf) },
-		"NewAEADFromSecure":  func() { _, _ = Default.NewAEADFromSecure(AES256GCM, nilBuf) },
-		"ParsePrivateSecure": func() { _, _ = Default.ParsePrivateKeySecure(nilBuf, 0) },
+		"NewAEADFromSecure":  func() { closeIf(Default.NewAEADFromSecure(AES256GCM, nilBuf)) },
+		"ParsePrivateSecure": func() { closeIf(Default.ParsePrivateKeySecure(nilBuf, 0)) },
 	}
 	for name, fn := range cases {
 		mustNotPanic(t, name, fn)
@@ -173,9 +178,9 @@ func TestAbuseEmptyAndNilArguments(t *testing.T) {
 		"DigestXOF(0)":      func() { _, _ = DigestXOF(SHAKE256, nil, 0) },
 		"DigestXOF(-1)":     func() { _, _ = DigestXOF(SHAKE256, nil, -1) },
 		"DigestXOF(huge)":   func() { _, _ = DigestXOF(SHAKE256, nil, 1<<20) },
-		"NewMAC(nilkey)":    func() { _, _ = Default.NewMAC(HMAC, nil, MACParams{Digest: SHA256}) },
-		"NewMAC(noname)":    func() { _, _ = Default.NewMAC(0, nil, MACParams{}) },
-		"NewMAC(CMAC bad)":  func() { _, _ = Default.NewMAC(CMAC, nil, MACParams{Cipher: AES256GCM}) },
+		"NewMAC(nilkey)":    func() { closeIf(Default.NewMAC(HMAC, nil, MACParams{Digest: SHA256})) },
+		"NewMAC(noname)":    func() { closeIf(Default.NewMAC(0, nil, MACParams{})) },
+		"NewMAC(CMAC bad)":  func() { closeIf(Default.NewMAC(CMAC, nil, MACParams{Cipher: AES256GCM})) },
 		"HKDF(0)":           func() { _, _ = Default.HKDF(SHA256, nil, nil, nil, 0) },
 		"HKDF(-1)":          func() { _, _ = Default.HKDF(SHA256, nil, nil, nil, -1) },
 		"HKDF(nilsecret)":   func() { _, _ = Default.HKDF(SHA256, nil, nil, nil, 32) },
@@ -191,30 +196,30 @@ func TestAbuseEmptyAndNilArguments(t *testing.T) {
 		"DeriveShared(0)":   func() { _, _ = DeriveSharedKey([]byte("s"), "c", 0) },
 		"DeriveShared(-1)":  func() { _, _ = DeriveSharedKey([]byte("s"), "c", -1) },
 		"DeriveShared(nil)": func() { _, _ = DeriveSharedKey(nil, "c", 32) },
-		"NewAEAD(nilkey)":   func() { _, _ = Default.NewAEAD(AES256GCM, nil) },
-		"NewAEAD(noname)":   func() { _, _ = Default.NewAEAD(0, nil) },
-		"NewAEAD(cbc)":      func() { _, _ = Default.NewAEAD(AES256CBC, make([]byte, 32)) },
-		"NewAEADRand(nil)":  func() { _, _ = Default.NewAEADRandomNonce(AES256GCM, nil) },
-		"NewCipher(nil)":    func() { _, _ = Default.NewCipher(AES256CBC, nil) },
-		"NewCipher(gcm)":    func() { _, _ = Default.NewCipher(AES256GCM, make([]byte, 32)) },
-		"NewKeyWrap(nil)":   func() { _, _ = Default.NewKeyWrap(nil, true) },
-		"NewHash(noname)":   func() { _, _ = Default.NewHash(0) },
-		"GenKey(noname)":    func() { _, _ = Default.GenerateKey(0) },
-		"GenKey(negbits)":   func() { _, _ = Default.GenerateKey(RSA, WithRSABits(-1)) },
-		"GenKey(nogroup)":   func() { _, _ = Default.GenerateKey(EC, WithGroup(0)) },
-		"GenKey(rsa grp)":   func() { _, _ = Default.GenerateKey(RSA, WithGroup(P256)) },
-		"ParsePKCS8(nil)":   func() { _, _ = Default.ParsePKCS8PrivateKey(nil) },
-		"ParsePKCS8PEM":     func() { _, _ = Default.ParsePKCS8PrivateKeyPEM(nil) },
-		"ParseSPKI(nil)":    func() { _, _ = Default.ParseSPKIPublicKey(nil) },
-		"ParseSPKIPEM(nil)": func() { _, _ = Default.ParseSPKIPublicKeyPEM(nil) },
-		"ParseSEC1(nil)":    func() { _, _ = Default.ParseSEC1PrivateKey(nil) },
-		"ParseSEC1PEM(nil)": func() { _, _ = Default.ParseSEC1PrivateKeyPEM(nil) },
-		"ParseRawPriv(nil)": func() { _, _ = Default.ParseRawPrivateKey(Ed25519, nil) },
-		"ParseRawPub(nil)":  func() { _, _ = Default.ParseRawPublicKey(Ed25519, nil) },
-		"ParseRawPriv(bad)": func() { _, _ = Default.ParseRawPrivateKey(0, []byte{1}) },
-		"NewSecureBuf(0)":   func() { _, _ = NewSecureBuffer(0) },
-		"NewSecureBuf(neg)": func() { _, _ = NewSecureBuffer(-1) },
-		"NewContext(bad)":   func() { _, _ = NewContext(Policy(99)) },
+		"NewAEAD(nilkey)":   func() { closeIf(Default.NewAEAD(AES256GCM, nil)) },
+		"NewAEAD(noname)":   func() { closeIf(Default.NewAEAD(0, nil)) },
+		"NewAEAD(cbc)":      func() { closeIf(Default.NewAEAD(AES256CBC, make([]byte, 32))) },
+		"NewAEADRand(nil)":  func() { closeIf(Default.NewAEADRandomNonce(AES256GCM, nil)) },
+		"NewCipher(nil)":    func() { closeIf(Default.NewCipher(AES256CBC, nil)) },
+		"NewCipher(gcm)":    func() { closeIf(Default.NewCipher(AES256GCM, make([]byte, 32))) },
+		"NewKeyWrap(nil)":   func() { closeIf(Default.NewKeyWrap(nil, true)) },
+		"NewHash(noname)":   func() { closeIf(Default.NewHash(0)) },
+		"GenKey(noname)":    func() { closeIf(Default.GenerateKey(0)) },
+		"GenKey(negbits)":   func() { closeIf(Default.GenerateKey(RSA, WithRSABits(-1))) },
+		"GenKey(nogroup)":   func() { closeIf(Default.GenerateKey(EC, WithGroup(0))) },
+		"GenKey(rsa grp)":   func() { closeIf(Default.GenerateKey(RSA, WithGroup(P256))) },
+		"ParsePKCS8(nil)":   func() { closeIf(Default.ParsePKCS8PrivateKey(nil)) },
+		"ParsePKCS8PEM":     func() { closeIf(Default.ParsePKCS8PrivateKeyPEM(nil)) },
+		"ParseSPKI(nil)":    func() { closeIf(Default.ParseSPKIPublicKey(nil)) },
+		"ParseSPKIPEM(nil)": func() { closeIf(Default.ParseSPKIPublicKeyPEM(nil)) },
+		"ParseSEC1(nil)":    func() { closeIf(Default.ParseSEC1PrivateKey(nil)) },
+		"ParseSEC1PEM(nil)": func() { closeIf(Default.ParseSEC1PrivateKeyPEM(nil)) },
+		"ParseRawPriv(nil)": func() { closeIf(Default.ParseRawPrivateKey(Ed25519, nil)) },
+		"ParseRawPub(nil)":  func() { closeIf(Default.ParseRawPublicKey(Ed25519, nil)) },
+		"ParseRawPriv(bad)": func() { closeIf(Default.ParseRawPrivateKey(0, []byte{1})) },
+		"NewSecureBuf(0)":   func() { closeIf(NewSecureBuffer(0)) },
+		"NewSecureBuf(neg)": func() { closeIf(NewSecureBuffer(-1)) },
+		"NewContext(bad)":   func() { closeIf(NewContext(Policy(99))) },
 		"ParseNames(empty)": func() {
 			_, _ = ParseDigestName("")
 			_, _ = ParseCipherName("")
@@ -408,12 +413,12 @@ func TestAbuseWrongSizes(t *testing.T) {
 		"derive nil":   func() { _, _ = k.Derive(nil, nil) },
 		"derive cofac": func() { _, _ = mlkem.Derive(mlkem, &DeriveOptions{CofactorMode: true}) },
 
-		"parse junk pkcs8": func() { _, _ = Default.ParsePKCS8PrivateKey(huge) },
-		"parse junk spki":  func() { _, _ = Default.ParseSPKIPublicKey(huge) },
-		"parse junk sec1":  func() { _, _ = Default.ParseSEC1PrivateKey(huge) },
-		"parse raw wrong":  func() { _, _ = Default.ParseRawPrivateKey(Ed25519, huge) },
-		"parse raw mlkem":  func() { _, _ = Default.ParseRawPrivateKey(MLKEM768, huge) },
-		"parse pem junk":   func() { _, _ = Default.ParsePKCS8PrivateKeyPEM(huge) },
+		"parse junk pkcs8": func() { closeIf(Default.ParsePKCS8PrivateKey(huge)) },
+		"parse junk spki":  func() { closeIf(Default.ParseSPKIPublicKey(huge)) },
+		"parse junk sec1":  func() { closeIf(Default.ParseSEC1PrivateKey(huge)) },
+		"parse raw wrong":  func() { closeIf(Default.ParseRawPrivateKey(Ed25519, huge)) },
+		"parse raw mlkem":  func() { closeIf(Default.ParseRawPrivateKey(MLKEM768, huge)) },
+		"parse pem junk":   func() { closeIf(Default.ParsePKCS8PrivateKeyPEM(huge)) },
 	}
 	for name, fn := range cases {
 		mustNotPanic(t, name, fn)
