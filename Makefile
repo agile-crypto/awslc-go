@@ -137,11 +137,16 @@ asan: ## All default-flavour tests with -asan against the Clang ASan archive
 
 # fuzz: each Go fuzz target of package awslc for FUZZTIME, one after another (go test -fuzz takes one target
 # per run), in the build's flavour. A crasher fails the run and is written to awslc/testdata/fuzz/.
+# The campaigns run on FUZZ_GOTOOLCHAIN, not on go.mod's minimum (go 1.25.7, which CI's setup-go installs):
+# Go before 1.26.12 and 1.27.5 has a race at the -fuzztime deadline (go.dev/issue/75804), so a campaign that
+# found nothing can still end "--- FAIL ... context deadline exceeded" when its time runs out.
 FUZZ_TARGETS := FuzzParsePKCS8 FuzzParseSPKI FuzzParseSEC1 FuzzP1363ToDER FuzzOpen FuzzVerify
 FUZZTIME ?= 60s
+FUZZ_GOTOOLCHAIN ?= go1.26.12
 
-fuzz: ## Run each fuzz target for FUZZTIME (default 60s)
-	@set -e; for f in $(FUZZ_TARGETS); do \
+fuzz: ## Run each fuzz target for FUZZTIME (default 60s), on FUZZ_GOTOOLCHAIN
+	@set -e; export GOTOOLCHAIN=$(FUZZ_GOTOOLCHAIN); echo "fuzz: $$(go version)"; \
+	for f in $(FUZZ_TARGETS); do \
 		echo "fuzz: $$f for $(FUZZTIME) ($(FLAVOUR) flavour)"; \
 		go test -run '^$$' -fuzz "^$$f$$" -fuzztime $(FUZZTIME) ./awslc; \
 	done; echo "fuzz: $(words $(FUZZ_TARGETS)) targets, $(FUZZTIME) each, no crash"
