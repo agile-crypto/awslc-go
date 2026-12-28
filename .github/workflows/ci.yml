@@ -111,3 +111,173 @@ jobs:
 
       - name: Run the FIPS gate
         run: scripts/ci.sh --require-fips
+
+  # The leak check, in both flavours: every test with -tags awslc_leakcheck. A test fails when an AddCleanup
+  # net ran (an owning object was dropped without Close) and TestAllocationBalance counts AWS-LC's allocations
+  # through its allocator hook (make leakcheck). The archives are the ones the gate and fips jobs build and
+  # cache, under the same keys.
+  leakcheck:
+    name: leakcheck (${{ matrix.flavour }} flavour, linux/amd64)
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [default, fips]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install the build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make ninja-build perl pkg-config
+
+      - name: Cache OpenSSL
+        if: matrix.flavour == 'default'
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.OPENSSL_PREFIX }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build OpenSSL
+        if: matrix.flavour == 'default' && steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          set -eux
+          curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          tar xf "openssl-${OPENSSL_VERSION}.tar.gz"
+          cd "openssl-${OPENSSL_VERSION}"
+          ./Configure --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl" --libdir=lib \
+            "-Wl,-rpath,${OPENSSL_PREFIX}/lib"
+          make -j"$(nproc)"
+          sudo make install_sw
+
+      - name: Cache AWS-LC
+        if: matrix.flavour == 'default'
+        id: cache-awslc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go/v*-default
+          key: awslc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Cache the AWS-LC FIPS module
+        if: matrix.flavour == 'fips'
+        id: cache-awslc-fips
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go/fips-*
+          key: awslc-fips-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Build AWS-LC (${{ matrix.flavour }} flavour)
+        if: (matrix.flavour == 'default' && steps.cache-awslc.outputs.cache-hit != 'true') || (matrix.flavour == 'fips' && steps.cache-awslc-fips.outputs.cache-hit != 'true')
+        run: AWSLC_FLAVOUR=${{ matrix.flavour }} scripts/build-awslc.sh
+
+      - name: Run the leak check
+        env:
+          PKG_CONFIG_PATH: ${{ matrix.flavour == 'default' && format('{0}/lib/pkgconfig', env.OPENSSL_PREFIX) || '' }}
+          CGO_LDFLAGS: ${{ matrix.flavour == 'default' && format('-Wl,-rpath,{0}/lib', env.OPENSSL_PREFIX) || '' }}
+        run: make leakcheck FLAVOUR=${{ matrix.flavour }}
+
+  # AddressSanitizer, the default flavour only: AWS-LC's CMake refuses ASAN without Clang, and a FIPS ASan
+  # build has no integrity check. The job builds the ASan archive every run (not cached), so its log always
+  # shows the CMake configure output, the Threads probe included (scripts/build-awslc.sh prints it), and then
+  # runs make asan: the tests with go test -asan, cgo compiled by the same Clang.
+  asan:
+    name: asan (default flavour, Clang, linux/amd64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install the build tools and Clang with its ASan runtime
+        # Without libclang-rt-18-dev, clang-18 cannot link -fsanitize=address, and CMake's Threads probe (whose
+        # test program is linked with that flag) fails with "Could NOT find Threads".
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build perl pkg-config clang-18 libclang-rt-18-dev
+          clang-18 --version
+
+      - name: Cache OpenSSL
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.OPENSSL_PREFIX }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build OpenSSL
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          set -eux
+          curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          tar xf "openssl-${OPENSSL_VERSION}.tar.gz"
+          cd "openssl-${OPENSSL_VERSION}"
+          ./Configure --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl" --libdir=lib \
+            "-Wl,-rpath,${OPENSSL_PREFIX}/lib"
+          make -j"$(nproc)"
+          sudo make install_sw
+
+      - name: Build the ASan archive (Clang, -DASAN=1; prints the CMake configure log)
+        env:
+          ASAN_CC: clang-18
+          ASAN_CXX: clang++-18
+        run: AWSLC_FLAVOUR=asan scripts/build-awslc.sh
+
+      - name: Run the tests under ASan
+        env:
+          PKG_CONFIG_PATH: ${{ env.OPENSSL_PREFIX }}/lib/pkgconfig
+          CGO_LDFLAGS: -Wl,-rpath,${{ env.OPENSSL_PREFIX }}/lib
+        run: make asan ASAN_CC=clang-18 ASAN_CXX=clang++-18
+
+  # Fuzzing, both flavours: make fuzz runs each Go fuzz target of package awslc for 60 s (FUZZTIME), one
+  # after another; a crasher fails the job, and the job uploads awslc/testdata/fuzz/ so it can be replayed.
+  fuzz:
+    name: fuzz (${{ matrix.flavour }} flavour, linux/amd64)
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [default, fips]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install the build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make ninja-build perl pkg-config
+
+      - name: Cache AWS-LC
+        if: matrix.flavour == 'default'
+        id: cache-awslc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go/v*-default
+          key: awslc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Cache the AWS-LC FIPS module
+        if: matrix.flavour == 'fips'
+        id: cache-awslc-fips
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go/fips-*
+          key: awslc-fips-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Build AWS-LC (${{ matrix.flavour }} flavour)
+        if: (matrix.flavour == 'default' && steps.cache-awslc.outputs.cache-hit != 'true') || (matrix.flavour == 'fips' && steps.cache-awslc-fips.outputs.cache-hit != 'true')
+        run: AWSLC_FLAVOUR=${{ matrix.flavour }} scripts/build-awslc.sh
+
+      - name: Fuzz each target for 60 s
+        run: make fuzz FLAVOUR=${{ matrix.flavour }} FUZZTIME=60s
+
+      - name: Upload the fuzz corpus and any crasher
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.flavour }}
+          path: awslc/testdata/fuzz/
+          if-no-files-found: ignore
