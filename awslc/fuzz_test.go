@@ -4,7 +4,11 @@ package awslc
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,8 +17,8 @@ import (
 // Go native fuzz targets for the parsers and the oracle-tier operations that take hostile bytes through the
 // shim. Each target's property: no crash, and a result consistent with the API's contract (a parsed key is
 // usable and re-encodes; Open never returns plaintext for bytes Seal did not make; Verify of bytes Sign did
-// not make is a bare ErrVerification or an argument error). go test runs the seed corpus; make fuzz runs
-// each target for FUZZTIME.
+// not make is exactly ErrVerification, and Verify agrees with Go's crypto/ecdsa and crypto/ed25519 on
+// every input). go test runs the seed corpus; make fuzz runs each target for FUZZTIME.
 
 // encodingSeeds adds every committed encoding fixture whose name starts with one of prefixes.
 func encodingSeeds(f *testing.F, prefixes ...string) {
@@ -58,6 +62,21 @@ func checkParsed(t *testing.T, k *Key, err error, marshal func(*Key) ([]byte, er
 	}
 	if _, err := marshal(k); err != nil {
 		t.Fatalf("a parsed key does not re-encode: %v", err)
+	}
+}
+
+// checkVerify fails t unless Verify's verdict (err) matches the standard library's (ok), and a rejection is
+// exactly ErrVerification. An accepted input the oracle rejects is a forgery Verify let through; a rejected
+// one the oracle accepts is a valid signature Verify refused. For ECDSA the oracle accepts (r, n-s) too.
+func checkVerify(t *testing.T, err error, ok bool, what string) {
+	t.Helper()
+	switch {
+	case err == nil && !ok:
+		t.Fatalf("Verify accepted %s that the standard library rejects", what)
+	case err != nil && ok:
+		t.Fatalf("Verify rejected %s that the standard library accepts: %v", what, err)
+	case err != nil && (!errors.Is(err, ErrVerification) || err.Error() != ErrVerification.Error()):
+		t.Fatalf("Verify of %s: %q, want exactly ErrVerification", what, err)
 	}
 }
 
@@ -116,15 +135,18 @@ func FuzzParseSEC1(f *testing.F) {
 }
 
 // FuzzP1363ToDER feeds r||s signatures to ECDSA Verify with Format SignatureP1363: the shim turns them into
-// DER (p1363_to_der) before AWS-LC verifies, so every input crosses that conversion. A signature the key
-// did not make must fail with exactly ErrVerification or an argument error; the real one must verify.
+// DER (p1363_to_der) before AWS-LC verifies, so every input crosses that conversion. Verify must accept
+// exactly the inputs crypto/ecdsa accepts (64 bytes, r then s big-endian, over SHA-256 of msg) and reject
+// every other input with exactly ErrVerification; the signature Sign made must verify.
 func FuzzP1363ToDER(f *testing.F) {
 	k, err := Default.GenerateKey(EC, WithGroup(P256))
 	if err != nil {
 		f.Fatal(err)
 	}
 	f.Cleanup(func() { k.Close() })
+	pub := stdPublic(f, k).(*ecdsa.PublicKey)
 	msg := []byte("p1363 fuzz message")
+	h := sha256.Sum256(msg)
 	opts := &SignOptions{Format: SignatureP1363}
 	sig, err := k.Sign(msg, opts)
 	if err != nil {
@@ -136,6 +158,11 @@ func FuzzP1363ToDER(f *testing.F) {
 	f.Add(append([]byte{0x80}, make([]byte, 63)...))
 	f.Add(sig[:63])
 	f.Add([]byte{})
+	// (r, n-s): the other valid signature over msg, which both verifiers must accept.
+	alt := make([]byte, 64)
+	copy(alt[:32], sig[:32])
+	new(big.Int).Sub(pub.Curve.Params().N, new(big.Int).SetBytes(sig[32:])).FillBytes(alt[32:])
+	f.Add(alt)
 	f.Fuzz(func(t *testing.T, s []byte) {
 		err := k.Verify(msg, s, opts)
 		if bytes.Equal(s, sig) {
@@ -144,16 +171,13 @@ func FuzzP1363ToDER(f *testing.F) {
 			}
 			return
 		}
-		if err == nil {
-			// Another valid signature over msg (ECDSA has two: (r, s) and (r, n-s)) is possible only from
-			// the key's own signing; a fuzzer cannot find one without the key.
-			t.Logf("a P1363 signature other than the one signed verified: %x", s)
-		}
+		ok := len(s) == 64 && ecdsa.Verify(pub, h[:], new(big.Int).SetBytes(s[:32]), new(big.Int).SetBytes(s[32:]))
+		checkVerify(t, err, ok, "a P1363 signature")
 	})
 }
 
 // FuzzOpen opens fuzzed ciphertexts under a fixed AES-256-GCM key and nonce. Anything Seal did not make must
-// return exactly ErrVerification and no plaintext; dst must stay unchanged beyond what Open documents.
+// return exactly ErrVerification and no plaintext.
 func FuzzOpen(f *testing.F) {
 	key := bytes.Repeat([]byte{0x42}, 32)
 	nonce := make([]byte, 12)
@@ -188,8 +212,9 @@ func FuzzOpen(f *testing.F) {
 	})
 }
 
-// FuzzVerify verifies fuzzed messages and signatures under fixed Ed25519 and ECDSA P-256 keys. Bytes the key
-// did not sign must fail with an error, never panic; the signed pair must verify.
+// FuzzVerify verifies fuzzed messages and signatures under fixed Ed25519 and ECDSA P-256 (DER, SHA-256)
+// keys. Verify must accept exactly the pairs crypto/ed25519 and crypto/ecdsa accept and reject every other
+// pair with exactly ErrVerification; the signed pair must verify.
 func FuzzVerify(f *testing.F) {
 	ed, err := Default.GenerateKey(Ed25519)
 	if err != nil {
@@ -200,6 +225,8 @@ func FuzzVerify(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Cleanup(func() { ed.Close(); ec.Close() })
+	edPub := stdPublic(f, ed).(ed25519.PublicKey)
+	ecPub := stdPublic(f, ec).(*ecdsa.PublicKey)
 	msg := []byte("fuzz verify message")
 	edSig, err := ed.Sign(msg, nil)
 	if err != nil {
@@ -226,10 +253,11 @@ func FuzzVerify(f *testing.F) {
 			}
 			return
 		}
-		if err == nil && !useEC {
-			// Ed25519 signatures are unique per message (RFC 8032 rejects non-canonical S): a different
-			// signature or message that verifies is a forgery.
-			t.Fatalf("Ed25519 Verify accepted a signature the key did not make: m=%x sig=%x", m, sig)
+		if useEC {
+			h := sha256.Sum256(m)
+			checkVerify(t, err, ecdsa.VerifyASN1(ecPub, h[:], sig), "an ECDSA signature")
+			return
 		}
+		checkVerify(t, err, ed25519.Verify(edPub, m, sig), "an Ed25519 signature")
 	})
 }
