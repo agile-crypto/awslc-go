@@ -215,7 +215,7 @@ func TestCapabilityTrialCgoCalls(t *testing.T) {
 		{AEADCapability{Cipher: AES128GCM}, 6},                         // secure alloc, init, seal, open, cleanup, unmap
 		{AEADCapability{Cipher: AES128GCM, RandomNonce: true}, 6},      // the same, with the random-nonce init
 		{AEADCapability{Cipher: AES128CCM}, 4},                         // new, seal, open, free
-		{CipherCapability{Cipher: AES128CBC}, 6},                       // new, encrypt, decrypt, and three frees
+		{CipherCapability{Cipher: AES128CBC}, 5},                       // new, encrypt, decrypt, two frees (the shim wipes the padding)
 		{CipherCapability{Cipher: AES128CTR}, 5},                       // new, encrypt, decrypt, two frees
 		{KEMCapability{Key: MLKEM512}, 4},                              // generate, encapsulate, decapsulate, free
 		{AgreementCapability{Key: X25519}, 6},                          // two generates, two derives, two frees

@@ -231,3 +231,53 @@ jobs:
           PKG_CONFIG_PATH: ${{ env.OPENSSL_PREFIX }}/lib/pkgconfig
           CGO_LDFLAGS: -Wl,-rpath,${{ env.OPENSSL_PREFIX }}/lib
         run: make asan ASAN_CC=clang-18 ASAN_CXX=clang++-18
+
+  # Fuzzing, both flavours: make fuzz runs each Go fuzz target of package awslc for 60 s (FUZZTIME), one
+  # after another; a crasher fails the job, and the job uploads awslc/testdata/fuzz/ so it can be replayed.
+  fuzz:
+    name: fuzz (${{ matrix.flavour }} flavour, linux/amd64)
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [default, fips]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install the build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake make ninja-build perl pkg-config
+
+      - name: Cache AWS-LC
+        if: matrix.flavour == 'default'
+        id: cache-awslc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go/v*-default
+          key: awslc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Cache the AWS-LC FIPS module
+        if: matrix.flavour == 'fips'
+        id: cache-awslc-fips
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/awslc-go/fips-*
+          key: awslc-fips-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('AWSLC_VERSION', 'scripts/build-awslc.sh') }}
+
+      - name: Build AWS-LC (${{ matrix.flavour }} flavour)
+        if: (matrix.flavour == 'default' && steps.cache-awslc.outputs.cache-hit != 'true') || (matrix.flavour == 'fips' && steps.cache-awslc-fips.outputs.cache-hit != 'true')
+        run: AWSLC_FLAVOUR=${{ matrix.flavour }} scripts/build-awslc.sh
+
+      - name: Fuzz each target for 60 s
+        run: make fuzz FLAVOUR=${{ matrix.flavour }} FUZZTIME=60s
+
+      - name: Upload the fuzz corpus and any crasher
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.flavour }}
+          path: awslc/testdata/fuzz/
+          if-no-files-found: ignore

@@ -24,7 +24,7 @@
 # The AWS-LC archive comes from scripts/build-awslc.sh. Its awslc-go.pc goes first on PKG_CONFIG_PATH; the
 # system path stays after it, so ossl-go (internal/colink) still finds OpenSSL's libcrypto.
 
-.PHONY: help build test-race cgocheck2 nocgo api-parity done-when vet fmt fmt-check ci leakcheck asan
+.PHONY: help build test-race cgocheck2 nocgo api-parity done-when vet fmt fmt-check ci leakcheck asan fuzz bench
 
 .DEFAULT_GOAL := help
 
@@ -135,7 +135,36 @@ asan: ## All default-flavour tests with -asan against the Clang ASan archive
 	GOCACHE="$(CACHE_HOME)/awslc-go/gocache-asan" CC="$(ASAN_CC)" CXX="$(ASAN_CXX)" \
 	go test -asan -count=1 -skip '$(ASAN_LEFT_OUT)' $(TESTFLAGS) ./awslc ./internal/colink ./internal/differential
 
-# The tests the Done-when lines name: E1-1's, then E1-2's and E1-3's by step, then E1-4's and E1-5's. done-when runs them by name, verbose, and
+# fuzz: each Go fuzz target of package awslc for FUZZTIME, one after another (go test -fuzz takes one target
+# per run), in the build's flavour. A crasher fails the run and is written to awslc/testdata/fuzz/.
+# The campaigns run on FUZZ_GOTOOLCHAIN, not on go.mod's minimum (go 1.25.7, which CI's setup-go installs):
+# Go before 1.26.12 and 1.27.5 has a race at the -fuzztime deadline (go.dev/issue/75804), so a campaign that
+# found nothing can still end "--- FAIL ... context deadline exceeded" when its time runs out.
+FUZZ_TARGETS := FuzzParsePKCS8 FuzzParseSPKI FuzzParseSEC1 FuzzP1363ToDER FuzzOpen FuzzVerify
+FUZZTIME ?= 60s
+FUZZ_GOTOOLCHAIN ?= go1.26.12
+
+fuzz: ## Run each fuzz target for FUZZTIME (default 60s), on FUZZ_GOTOOLCHAIN
+	@set -e; export GOTOOLCHAIN=$(FUZZ_GOTOOLCHAIN); echo "fuzz: $$(go version)"; \
+	for f in $(FUZZ_TARGETS); do \
+		echo "fuzz: $$f for $(FUZZTIME) ($(FLAVOUR) flavour)"; \
+		go test -run '^$$' -fuzz "^$$f$$" -fuzztime $(FUZZTIME) ./awslc; \
+	done; echo "fuzz: $(words $(FUZZ_TARGETS)) targets, $(FUZZTIME) each, no crash"
+
+# bench: awslc's benchmarks (awslc/bench_test.go) in both flavours; in the default flavour also the same
+# benchmarks through ossl-go (internal/differential/bench_osslgo_test.go), which the FIPS flavour does not
+# compile (R17). BENCHTIME sets -benchtime.
+BENCHTIME ?= 1s
+
+bench: ## awslc benchmarks; plus ossl-go's from internal/differential in the default flavour
+	go test -run '^$$' -bench '^Benchmark(Digest|Sign|Verify|Seal|Open)$$' -benchmem -benchtime $(BENCHTIME) ./awslc
+ifeq ($(FLAVOUR),default)
+	go test -run '^$$' -bench '^BenchmarkOsslGo(Digest|Sign|Verify|Seal|Open)$$' -benchmem -benchtime $(BENCHTIME) ./internal/differential
+else
+	@echo "bench: the ossl-go benchmarks (internal/differential, a !awslc_fips file) are not applicable in the FIPS flavour"
+endif
+
+# The tests the Done-when lines name: E1-1's, then E1-2's and E1-3's by step, then E1-4's, E1-5's and E1-6's. done-when runs them by name, verbose, and
 # fails unless each one reports "--- PASS", so the CI log of every architecture shows each of them ran and
 # passed (a renamed or skipped test fails the gate instead of silently dropping out).
 DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesDecoded \
@@ -176,7 +205,10 @@ DONE_WHEN_TESTS := TestSymbolsArePrefixed TestCoLinkWithOsslGo TestErrorEntriesD
 	TestSecureExportRejectsShortBuffer TestResidueSecureExport TestSecureExportCgoCalls \
 	TestFIPSModeMatchesTag TestSelfTest TestCheckVersion TestNamesResolve \
 	TestEveryShimHasAClass TestStrictRefusedInNonFIPSBuild TestRandomNonceAEADKeySizes \
-	TestStructuralVerdictMatchesReality TestTablesMatchLibrary TestRSAKEMNotInTables
+	TestStructuralVerdictMatchesReality TestTablesMatchLibrary TestRSAKEMNotInTables \
+	TestAbuseNilReceivers TestAbuseEmptyAndNilArguments TestAbuseUseAfterClose TestAbuseWrongSizes \
+	TestAbuseCrossAlgorithmOptions TestAbuseAEADConstruction TestAbuseCostAndSizeParametersAreBounded \
+	TestHostileInputsInChildProcess TestOneCgoCallPerOperation
 
 # E1-5's FIPS-only tests (files with //go:build awslc_fips); the default flavour does not compile them.
 FIPS_DONE_WHEN_TESTS := TestFIPSModuleStaticallyLinked TestFIPSBinaryHasNoOpenSSL \
