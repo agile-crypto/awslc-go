@@ -142,7 +142,7 @@ func (w *KeyWrap) run(in []byte, size int, wrap bool) ([]byte, error) {
 		bytesPtr(out), C.size_t(len(out)))
 	runtime.KeepAlive(in)
 	if err := serviceResult(w.name.String()+map[bool]string{false: " Unwrap", true: " Wrap"}[wrap], "awslc_keywrap_run", w.policy, &res, out); err != nil {
-		clear(out) // the shim wiped out in C already; clear is no second cgo call (R1)
+		clear(out) // a failed wrap or unwrap was wiped in C (the shim), a RequireApproved refusal by gate; no second cgo call (R1)
 		return nil, err
 	}
 	return out[:res.outlen], nil
