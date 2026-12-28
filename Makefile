@@ -112,8 +112,8 @@ leakcheck: ## All tests with -tags awslc_leakcheck (both flavours); fail on a ne
 
 # asan: the default flavour only (a FIPS ASan build has no integrity check). The archive is the ASan build of
 # the same release (AWSLC_FLAVOUR=asan scripts/build-awslc.sh), in its own prefix with its own GOCACHE; cgo
-# compiles with the same Clang, as go -asan needs. ASAN_OPTIONS keeps Go's defaults and adds detect_leaks=0:
-# LeakSanitizer reports the Go runtime's own C allocations, and leakcheck is the leak gate.
+# compiles with the same Clang, as go -asan needs. LeakSanitizer stays on (Go's default for -asan): it reports
+# C memory still allocated when the test binary exits.
 #
 # Every test of ./awslc, ./internal/colink and ./internal/differential runs except ASAN_LEFT_OUT, which the
 # gate and leakcheck jobs run instead:
@@ -133,7 +133,6 @@ asan: ## All default-flavour tests with -asan against the Clang ASan archive
 	@echo "asan: left out (run by the gate and leakcheck jobs): $(ASAN_LEFT_OUT) and ./internal/residue"
 	PKG_CONFIG_PATH="$(ASAN_PREFIX)/lib/pkgconfig$(if $(CALLER_PKG_CONFIG_PATH),:$(CALLER_PKG_CONFIG_PATH))" \
 	GOCACHE="$(CACHE_HOME)/awslc-go/gocache-asan" CC="$(ASAN_CC)" CXX="$(ASAN_CXX)" \
-	ASAN_OPTIONS="detect_leaks=0" \
 	go test -asan -count=1 -skip '$(ASAN_LEFT_OUT)' $(TESTFLAGS) ./awslc ./internal/colink ./internal/differential
 
 # The tests the Done-when lines name: E1-1's, then E1-2's and E1-3's by step, then E1-4's and E1-5's. done-when runs them by name, verbose, and
