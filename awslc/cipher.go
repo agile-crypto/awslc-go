@@ -271,11 +271,11 @@ func (x *Cipher) run(dst, iv, in []byte, decrypt bool) ([]byte, error) {
 	runtime.KeepAlive(iv)
 	runtime.KeepAlive(in)
 	if err := serviceResult(x.name.String()+map[bool]string{false: " Encrypt", true: " Decrypt"}[decrypt], "awslc_cipher_run", x.policy, &res, out); err != nil {
-		Zero(out)
+		clear(out) // the shim wiped out in C already; clear is no second cgo call (R1)
 		return nil, err
 	}
 	if n := int(res.outlen); n < len(out) {
-		Zero(out[n:])
+		clear(out[n:]) // the shim wiped the dropped padding in C already
 		ret = ret[:len(ret)-len(out)+n]
 	}
 	return ret, nil

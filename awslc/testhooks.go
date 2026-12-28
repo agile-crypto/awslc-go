@@ -118,6 +118,10 @@ static int awslc_test_plain_mem(void) {
 #include <signal.h>
 static void awslc_test_signal_self(void) { pthread_kill(pthread_self(), SIGURG); }
 
+// awslc_test_abort calls abort(), as AWS-LC does on the paths F-08 lists: the control of
+// TestHostileInputsInChildProcess, which must see the child die.
+static void awslc_test_abort(void) { abort(); }
+
 // ---- Counting allocator (TestAllocationBalance) ----
 //
 // AWS-LC's allocator hook, CRYPTO_set_mem_functions, routes every OPENSSL_malloc, OPENSSL_realloc and
@@ -713,6 +717,9 @@ func testOpenSSLMemCount() (live, bytes, total int64) {
 	C.awslc_test_count_read(&l, &b, &n)
 	return int64(l), int64(b), int64(n)
 }
+
+// testAbort calls C abort(): it does not return.
+func testAbort() { C.awslc_test_abort() }
 
 // testCleanupCounts returns how many AddCleanup nets ran, in total and per type.
 func testCleanupCounts() (int, []string) { return cleanupCounts() }

@@ -11,7 +11,7 @@
 #                                      print only the tests the flavour leaves out, and exit
 #
 # Left-out tests are found by scanning build constraints: a *_test.go whose //go:build line contains
-# !awslc_fips is not compiled with -tags awslc_fips, so its Test functions do not run in the FIPS flavour
+# !awslc_fips is not compiled with -tags awslc_fips, so its Test, Benchmark and Fuzz functions do not run in the FIPS flavour
 # (they are not applicable there, never skipped); a file whose constraint needs awslc_fips does not run in the
 # default flavour.
 set -eu
@@ -30,7 +30,7 @@ left_out() {
       *) echo "$c" | grep -q '!awslc_fips' && continue
          echo "$c" | grep -q 'awslc_fips' || continue ;;
     esac
-    sed -n 's/^func \(Test[A-Za-z0-9_]*\)(.*/\1/p' "$f" | while read -r t; do
+    sed -n 's/^func \(\(Test\|Benchmark\|Fuzz\)[A-Za-z0-9_]*\)(.*/\1/p' "$f" | while read -r t; do
       echo "  ${f#./}: $t ($c)"
     done
   done
