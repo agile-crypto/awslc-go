@@ -79,7 +79,7 @@ func newStream(op string, k *Key, opts *SignOptions, verify bool) (*stream, erro
 			return err
 		}
 		s = &stream{c: sc, opts: c, size: k.size, alg: k.alg, policy: k.policy, verify: verify}
-		s.cleanup = runtime.AddCleanup(s, func(sc streamC) { C.awslc_stream_free(sc.md, sc.pkey) }, sc)
+		s.cleanup = addCleanup(s, "Signer/Verifier", func(sc streamC) { C.awslc_stream_free(sc.md, sc.pkey) }, sc)
 		return nil
 	})
 	return s, err

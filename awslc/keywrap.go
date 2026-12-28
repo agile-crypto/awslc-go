@@ -64,7 +64,7 @@ func newKeyWrap(kek []byte, padded bool, p Policy) (*KeyWrap, error) {
 		return nil, err
 	}
 	w := &KeyWrap{padded: padded, name: name, policy: p, ks: ks}
-	w.cleanup = runtime.AddCleanup(w, func(b *SecureBuffer) { b.Close() }, ks)
+	w.cleanup = addCleanup(w, "KeyWrap", func(b *SecureBuffer) { b.Close() }, ks)
 	return w, nil
 }
 

@@ -153,7 +153,7 @@ func newCipher(name CipherName, key []byte, p Policy, opts []CipherOption) (*Cip
 		return nil, err
 	}
 	x := &Cipher{name: name, padding: cfg.padding, cbc: cbc, policy: p, enc: enc, dec: dec}
-	x.cleanup = runtime.AddCleanup(x, cipherState.free, cipherState{enc, dec})
+	x.cleanup = addCleanup(x, "Cipher", cipherState.free, cipherState{enc, dec})
 	return x, nil
 }
 

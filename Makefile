@@ -10,6 +10,11 @@
 #   done-when   run the tests the Done-when lines of E1-1 to E1-5 name, and fail unless each one reports PASS
 #   vet         go vet
 #   fmt-check   fail if any Go source is not gofmt'd
+#   leakcheck   all tests with -tags awslc_leakcheck: a test fails when an AddCleanup net ran (an object was
+#               dropped without Close) or when an operation leaves AWS-LC allocations behind; both flavours
+#   asan        all tests of the default flavour with -asan, against the Clang ASan archive that
+#               AWSLC_FLAVOUR=asan scripts/build-awslc.sh builds (its own prefix and GOCACHE); the default
+#               flavour only, as a FIPS ASan build has no integrity check
 #
 # Flavours: FLAVOUR=default (the default) links the symbol-prefixed AWS-LC v5.18.0; FLAVOUR=fips links the
 # AWS-LC FIPS 4.0.0 module and adds -tags=awslc_fips to every go command. Each flavour has its own archive
@@ -19,7 +24,7 @@
 # The AWS-LC archive comes from scripts/build-awslc.sh. Its awslc-go.pc goes first on PKG_CONFIG_PATH; the
 # system path stays after it, so ossl-go (internal/colink) still finds OpenSSL's libcrypto.
 
-.PHONY: help build test-race cgocheck2 nocgo api-parity done-when vet fmt fmt-check ci
+.PHONY: help build test-race cgocheck2 nocgo api-parity done-when vet fmt fmt-check ci leakcheck asan
 
 .DEFAULT_GOAL := help
 
@@ -28,15 +33,18 @@ CACHE_HOME := $(or $(XDG_CACHE_HOME),$(HOME)/.cache)
 ifeq ($(FLAVOUR),default)
 AWSLC_TAG := $(shell sed -n 's/^AWSLC_TAG=//p' AWSLC_VERSION)
 AWSLC_PREFIX ?= $(CACHE_HOME)/awslc-go/$(AWSLC_TAG)-default
+FLAVOUR_TAGS :=
 else ifeq ($(FLAVOUR),fips)
 AWSLC_FIPS_COMMIT := $(shell sed -n 's/^AWSLC_FIPS_COMMIT=//p' AWSLC_VERSION)
 AWSLC_PREFIX ?= $(CACHE_HOME)/awslc-go/fips-$(shell echo $(AWSLC_FIPS_COMMIT) | cut -c1-8)
 export GOFLAGS := $(strip $(GOFLAGS) -tags=awslc_fips)
+FLAVOUR_TAGS := awslc_fips,
 else
 $(error FLAVOUR must be default or fips, not '$(FLAVOUR)')
 endif
 export GOCACHE := $(CACHE_HOME)/awslc-go/gocache-$(FLAVOUR)
 
+CALLER_PKG_CONFIG_PATH := $(PKG_CONFIG_PATH)
 export PKG_CONFIG_PATH := $(AWSLC_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
 
 help: ## Show the targets
@@ -88,6 +96,45 @@ fmt-check: ## Fail if any Go source is not gofmt'd
 
 ci: fmt-check vet build test-race cgocheck2 nocgo api-parity done-when ## CI gate
 	@echo "ci: passed"
+
+# leakcheck: the package's TestMain fails the run when any AddCleanup net ran, and TestNoCleanupRan and
+# TestAllocationBalance must each report PASS, so that a renamed or skipped test fails the target.
+LEAKCHECK_TESTS := TestNoCleanupRan TestAllocationBalance
+
+leakcheck: ## All tests with -tags awslc_leakcheck (both flavours); fail on a net that ran or an unbalanced allocation
+	@set -e; out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \
+	go test -count=1 -v -tags $(FLAVOUR_TAGS)awslc_leakcheck $(TESTFLAGS) ./... > "$$out" 2>&1 || { cat "$$out"; exit 1; }; \
+	grep -E -- '^(ok|FAIL|---) |leakcheck:|F-07:|control:' "$$out" || true; \
+	for t in $(LEAKCHECK_TESTS); do \
+		grep -q -- "^--- PASS: $$t " "$$out" || { echo "leakcheck: $$t did not report PASS"; cat "$$out"; exit 1; }; \
+		echo "leakcheck: $$t PASS ($(FLAVOUR) flavour, $$(go env GOOS)/$$(go env GOARCH))"; \
+	done
+
+# asan: the default flavour only (a FIPS ASan build has no integrity check). The archive is the ASan build of
+# the same release (AWSLC_FLAVOUR=asan scripts/build-awslc.sh), in its own prefix with its own GOCACHE; cgo
+# compiles with the same Clang, as go -asan needs. ASAN_OPTIONS keeps Go's defaults and adds detect_leaks=0:
+# LeakSanitizer reports the Go runtime's own C allocations, and leakcheck is the leak gate.
+#
+# Every test of ./awslc, ./internal/colink and ./internal/differential runs except ASAN_LEFT_OUT, which the
+# gate and leakcheck jobs run instead:
+#   - the residue scans (TestResidue*, and package internal/residue, which has no C code): they read every
+#     private anonymous mapping, and ASan's shadow memory is one of terabytes;
+#   - the three tests of real page locking (TestSecureBufferLockedAndNoDump, TestSecureBufferMlockFailureIsError,
+#     TestSecureBufferDroppedStaysMapped): the ASan runtime intercepts mlock and munlock and returns 0 without
+#     locking (compiler-rt sanitizer_common_interceptors.inc, "MlockIsUnsupported"), so no page is locked.
+ASAN_PREFIX ?= $(CACHE_HOME)/awslc-go/$(shell sed -n 's/^AWSLC_TAG=//p' AWSLC_VERSION)-asan
+ASAN_CC ?= clang
+ASAN_CXX ?= clang++
+ASAN_LEFT_OUT := ^TestResidue|^TestSecureBufferLockedAndNoDump$$|^TestSecureBufferMlockFailureIsError$$|^TestSecureBufferDroppedStaysMapped$$
+
+asan: ## All default-flavour tests with -asan against the Clang ASan archive
+	@[ "$(FLAVOUR)" = default ] || { echo "asan: the default flavour only (FLAVOUR=$(FLAVOUR)): a FIPS ASan build has no integrity check"; exit 2; }
+	@[ -f "$(ASAN_PREFIX)/lib/pkgconfig/awslc-go.pc" ] || { echo "asan: no $(ASAN_PREFIX)/lib/pkgconfig/awslc-go.pc: run AWSLC_FLAVOUR=asan scripts/build-awslc.sh"; exit 2; }
+	@echo "asan: left out (run by the gate and leakcheck jobs): $(ASAN_LEFT_OUT) and ./internal/residue"
+	PKG_CONFIG_PATH="$(ASAN_PREFIX)/lib/pkgconfig$(if $(CALLER_PKG_CONFIG_PATH),:$(CALLER_PKG_CONFIG_PATH))" \
+	GOCACHE="$(CACHE_HOME)/awslc-go/gocache-asan" CC="$(ASAN_CC)" CXX="$(ASAN_CXX)" \
+	ASAN_OPTIONS="detect_leaks=0" \
+	go test -asan -count=1 -skip '$(ASAN_LEFT_OUT)' $(TESTFLAGS) ./awslc ./internal/colink ./internal/differential
 
 # The tests the Done-when lines name: E1-1's, then E1-2's and E1-3's by step, then E1-4's and E1-5's. done-when runs them by name, verbose, and
 # fails unless each one reports "--- PASS", so the CI log of every architecture shows each of them ran and

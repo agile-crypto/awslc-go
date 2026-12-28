@@ -118,6 +118,71 @@ static int awslc_test_plain_mem(void) {
 #include <signal.h>
 static void awslc_test_signal_self(void) { pthread_kill(pthread_self(), SIGURG); }
 
+// ---- Counting allocator (TestAllocationBalance) ----
+//
+// AWS-LC's allocator hook, CRYPTO_set_mem_functions, routes every OPENSSL_malloc, OPENSSL_realloc and
+// OPENSSL_free through three functions; it can be set once per process, before memory from the default
+// allocator is freed, so only a child process installs it. These count the live allocations and bytes, and
+// keep what the default allocator does: an 8-byte size prefix (OPENSSL_MALLOC_PREFIX, so a block the default
+// allocated before the switch is freed correctly, uncounted) and a wipe before the free (crypto/mem.c,
+// OPENSSL_free), so the code under test sees no difference. The test reads differences, never absolutes.
+#include <stdatomic.h>
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/asan_interface.h>
+#endif
+#endif
+#define AWSLC_COUNT_PREFIX 8
+static atomic_llong awslc_count_live, awslc_count_bytes, awslc_count_total;
+static void *awslc_count_malloc(size_t n, const char *f, int l) {
+  (void)f, (void)l;
+  if (n + AWSLC_COUNT_PREFIX < n) return NULL;
+  uint8_t *p = malloc(n + AWSLC_COUNT_PREFIX);
+  if (p == NULL) return NULL;
+  *(size_t *)p = n;
+  atomic_fetch_add(&awslc_count_live, 1);
+  atomic_fetch_add(&awslc_count_bytes, (long long)n);
+  atomic_fetch_add(&awslc_count_total, 1);
+  return p + AWSLC_COUNT_PREFIX;
+}
+static void awslc_count_free(void *q, const char *f, int l) {
+  (void)f, (void)l;
+  if (q == NULL) return;
+  uint8_t *p = (uint8_t *)q - AWSLC_COUNT_PREFIX;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  __asan_unpoison_memory_region(p, AWSLC_COUNT_PREFIX);  // the default allocator poisons its prefix
+#endif
+#endif
+  size_t n = *(size_t *)p;
+  OPENSSL_cleanse(p, n + AWSLC_COUNT_PREFIX);
+  free(p);
+  atomic_fetch_sub(&awslc_count_live, 1);
+  atomic_fetch_sub(&awslc_count_bytes, (long long)n);
+}
+static void *awslc_count_realloc(void *q, size_t n, const char *f, int l) {
+  if (q == NULL) return awslc_count_malloc(n, f, l);
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  __asan_unpoison_memory_region((uint8_t *)q - AWSLC_COUNT_PREFIX, AWSLC_COUNT_PREFIX);
+#endif
+#endif
+  size_t old = *(size_t *)((uint8_t *)q - AWSLC_COUNT_PREFIX);
+  void *r = awslc_count_malloc(n, f, l);
+  if (r == NULL) return NULL;
+  memcpy(r, q, old < n ? old : n);
+  awslc_count_free(q, f, l);
+  return r;
+}
+static int awslc_test_count_mem(void) {
+  return CRYPTO_set_mem_functions(awslc_count_malloc, awslc_count_realloc, awslc_count_free);
+}
+static void awslc_test_count_read(long long *live, long long *bytes, long long *total) {
+  *live = atomic_load(&awslc_count_live);
+  *bytes = atomic_load(&awslc_count_bytes);
+  *total = atomic_load(&awslc_count_total);
+}
+
 // awslc_test_leave_vregs is a shim (AWSLC_BEGIN ... AWSLC_END) whose operation loads the 64 bytes at p into
 // vector registers and leaves them there, as AWS-LC's SHA, AES and ChaCha20 assembly leaves key material:
 // xmm12-xmm15 on x86-64, and zmm31 too where AVX-512 is present; v28-v31 on arm64. None of them is used by
@@ -636,6 +701,28 @@ func testPlantPlainFree(secret []byte) {
 // free, for the rest of the process. Only for residue tests, in their child process; false when AWS-LC
 // refused (the functions were already set).
 func testPlainOpenSSLMem() bool { return C.awslc_test_plain_mem() == 1 }
+
+// testCountingOpenSSLMem routes OPENSSL_malloc, realloc and free through a counting allocator that keeps the
+// default's size prefix and wipe, for the rest of the process. Only in a child process; false when AWS-LC
+// refused (an allocator was set already, or the OPENSSL_memory_* symbols are defined).
+func testCountingOpenSSLMem() bool { return C.awslc_test_count_mem() == 1 }
+
+// testOpenSSLMemCount reads the counting allocator: allocations live now, their bytes, and allocations made.
+func testOpenSSLMemCount() (live, bytes, total int64) {
+	var l, b, n C.longlong
+	C.awslc_test_count_read(&l, &b, &n)
+	return int64(l), int64(b), int64(n)
+}
+
+// testCleanupCounts returns how many AddCleanup nets ran, in total and per type.
+func testCleanupCounts() (int, []string) { return cleanupCounts() }
+
+// testResetCleanupCounts forgets the cleanups counted so far: for a control test that leaks on purpose.
+func testResetCleanupCounts() {
+	cleanupsRan.mu.Lock()
+	cleanupsRan.by = nil
+	cleanupsRan.mu.Unlock()
+}
 
 // testSignalSelf sends SIGURG to the calling thread, so that its registers are saved on its signal stack.
 // The caller locks the goroutine to its thread to make that the thread of its previous cgo call.
