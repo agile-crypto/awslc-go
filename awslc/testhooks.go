@@ -124,8 +124,12 @@ static void awslc_test_signal_self(void) { pthread_kill(pthread_self(), SIGURG);
 // OPENSSL_free through three functions; it can be set once per process, before memory from the default
 // allocator is freed, so only a child process installs it. These count the live allocations and bytes, and
 // keep what the default allocator does: an 8-byte size prefix (OPENSSL_MALLOC_PREFIX, so a block the default
-// allocated before the switch is freed correctly, uncounted) and a wipe before the free (crypto/mem.c,
-// OPENSSL_free), so the code under test sees no difference. The test reads differences, never absolutes.
+// allocated before the switch is still freed correctly) and a wipe before the free (crypto/mem.c,
+// OPENSSL_free), so the code under test sees no difference. Such a block is not told apart from ours, though:
+// freeing or reallocating it subtracts 1 and its size from live and bytes, which never counted it (a tag in a
+// wider prefix of our own could not be read safely in front of the default's 8-byte prefix). The test reads
+// differences, never absolutes, over loops run after a warm-up: a pre-switch block freed inside a measured
+// loop shows as an imbalance, or could offset a leak of exactly as many blocks and bytes.
 #include <stdatomic.h>
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
