@@ -392,7 +392,7 @@ func (a *AEAD) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) {
 		shim = "awslc_ccm_open"
 	}
 	if err := serviceResult(a.name.String()+" Open", shim, a.policy, &res, out); err != nil {
-		clear(out) // the shim wiped out in C already; clear is no second cgo call (R1)
+		clear(out) // a failed open was wiped in C (the shim), a RequireApproved refusal by gate; no second cgo call (R1)
 		return nil, err
 	}
 	if int(res.outlen) != n {

@@ -271,7 +271,9 @@ func (x *Cipher) run(dst, iv, in []byte, decrypt bool) ([]byte, error) {
 	runtime.KeepAlive(iv)
 	runtime.KeepAlive(in)
 	if err := serviceResult(x.name.String()+map[bool]string{false: " Encrypt", true: " Decrypt"}[decrypt], "awslc_cipher_run", x.policy, &res, out); err != nil {
-		clear(out) // the shim wiped out in C already; clear is no second cgo call (R1)
+		// A failed Decrypt was wiped in C (the shim) and a RequireApproved refusal by gate; a failed Encrypt
+		// is wiped only here. clear is Go, no second cgo call (R1).
+		clear(out)
 		return nil, err
 	}
 	if n := int(res.outlen); n < len(out) {
