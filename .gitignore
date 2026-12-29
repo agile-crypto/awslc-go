@@ -1,0 +1,8 @@
+# Build outputs and caches
+*.test
+*.out
+/.awslc/
+/.worktrees/
+# Never committed (design goals)
+gen/
+graphify-out/
